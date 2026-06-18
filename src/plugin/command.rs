@@ -134,7 +134,7 @@ unsafe extern "C" fn execute(args: *const cc_string, args_count: c_int) {
                 }
             }
         }
-        Some("go") => {
+        Some("come") => {
             if pet::walk_pet_to_player() {
                 chat::print("&e[Pet] On my way!");
             } else {
@@ -148,8 +148,8 @@ unsafe extern "C" fn execute(args: *const cc_string, args_count: c_int) {
                  name = you)",
             );
             chat::print(
-                "&aUsage: &f/client pet go &e-- walk your pet to you (teleports if no path or too \
-                 far)",
+                "&aUsage: &f/client pet come &e-- walk your pet to you (teleports if no path or \
+                 too far)",
             );
         }
     }
@@ -170,7 +170,7 @@ impl CommandModule {
                         "&eBring your pet to your position.",
                         "&aUsage: &f/client pet copy [name]",
                         "&eCopy an entity's model to your pet. No name copies your own model.",
-                        "&aUsage: &f/client pet go",
+                        "&aUsage: &f/client pet come",
                         "&eWalk your pet to your position. Teleports if no path or too far away.",
                     ],
                 );
