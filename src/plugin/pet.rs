@@ -16,6 +16,7 @@ use classicube_helpers::{
 };
 use classicube_sys::Vec3;
 use pathfind::Cell;
+use tracing::debug;
 
 use self::entity::PetEntity;
 use crate::plugin::module::Module;
@@ -198,6 +199,7 @@ pub fn walk_pet_to_player() -> bool {
     let player_pos = local_player.get_position();
 
     if !pathfind::world_is_loaded() {
+        debug!("walk_pet_to_player: world not loaded, teleporting pet to player");
         return bring_pet_to_player();
     }
 
@@ -224,6 +226,11 @@ pub fn walk_pet_to_player() -> bool {
 
     let horiz_dist = (pet_cell.x - goal_cell.x).abs() + (pet_cell.z - goal_cell.z).abs();
     if horiz_dist > pathfind::MAX_PATH_DISTANCE {
+        debug!(
+            horiz_dist,
+            max = pathfind::MAX_PATH_DISTANCE,
+            "walk_pet_to_player: pet too far from player, teleporting"
+        );
         return bring_pet_to_player();
     }
 
@@ -252,6 +259,13 @@ pub fn walk_pet_to_player() -> bool {
         // Pet is already at the goal cell; nothing meaningful to walk.
         Some(_) => true,
         // No path found (walled off, fell out of search budget, etc.).
-        None => bring_pet_to_player(),
+        None => {
+            debug!(
+                pet_cell = ?pet_cell,
+                goal_cell = ?goal_cell,
+                "walk_pet_to_player: no path found, teleporting pet to player"
+            );
+            bring_pet_to_player()
+        }
     }
 }

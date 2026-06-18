@@ -295,6 +295,56 @@ fn find_path_snaps_start_to_ground() {
     assert_eq!(path.first(), Some(&Cell { x: 0, y: 1, z: 5 }));
 }
 
+#[test]
+fn snap_to_ground_on_slab_bumps_up() {
+    // Floor at y=0 (full block, top=1.0). Slab at (5,1,5) with top=0.5 (so
+    // world-Y surface = 1.5). The floored feet cell is (5,1,5) -- inside the
+    // slab. snap_to_ground must bump to y=2 so the slab becomes the support.
+    let mut g = FakeGrid::new(10, 5, 10);
+    g.fill_floor(0);
+    g.set_solid(5, 1, 5);
+    g.set_surface(5, 1, 5, 0.5);
+    assert_eq!(
+        snap_to_ground(&g, Cell { x: 5, y: 1, z: 5 }),
+        Some(Cell { x: 5, y: 2, z: 5 }),
+        "floored-into-slab cell should snap up to the air cell above the slab"
+    );
+    // Already-correct air cell above the slab snaps to itself.
+    assert_eq!(
+        snap_to_ground(&g, Cell { x: 5, y: 2, z: 5 }),
+        Some(Cell { x: 5, y: 2, z: 5 }),
+        "air cell above slab should snap to itself"
+    );
+}
+
+#[test]
+fn find_path_goal_on_slab() {
+    // Reproduces the report: player is standing on a slab, /client pet come
+    // should walk the pet there instead of teleporting.
+    //
+    // Floor at y=0 (full blocks). Slab at (5,1,5). Pet start = (0,1,5)
+    // (full-block ground). Goal is the floored cell (5,1,5) -- inside the slab
+    // as walk_pet_to_player would produce. snap_to_ground must resolve it to
+    // (5,2,5) so A* can connect start and goal.
+    let mut g = FakeGrid::new(10, 5, 10);
+    g.fill_floor(0);
+    g.set_solid(5, 1, 5);
+    g.set_surface(5, 1, 5, 0.5);
+    let path = find_path(
+        &g,
+        Cell { x: 0, y: 1, z: 5 },
+        Cell { x: 5, y: 1, z: 5 }, // floored-into-slab, like walk_pet_to_player
+        MAX_EXPLORED_NODES,
+    );
+    let path = path.expect("should find a path to the slab, not teleport");
+    assert_eq!(path.first(), Some(&Cell { x: 0, y: 1, z: 5 }));
+    assert_eq!(
+        path.last(),
+        Some(&Cell { x: 5, y: 2, z: 5 }),
+        "goal should be snapped up to the air cell above the slab"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // cell_successors
 // ---------------------------------------------------------------------------
@@ -337,12 +387,12 @@ fn cell_successors_step_up_blocked_by_source_ceiling() {
 fn step_walk_advances_toward_waypoint_without_overshoot() {
     let target = v(5.0, 0.0, 0.0);
     let mut path = VecDeque::from([target]);
-    // delta=0.1: budget = min(WALK_SPEED*0.1, MAX_STEP) = min(0.1, 0.9) = 0.1
-    // dist = 5.0 > 0.1 -> partial move
+    // delta=0.1: budget = min(WALK_SPEED*0.1, MAX_STEP) = min(0.2, 0.9) = 0.2
+    // dist = 5.0 > 0.2 -> partial move
     let result = step_walk(v(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, &mut path, 0.1);
     assert!(
-        (result.position.x - 0.1).abs() < 1e-4,
-        "expected ~0.1 advance, got {}",
+        (result.position.x - 0.2).abs() < 1e-4,
+        "expected ~0.2 advance, got {}",
         result.position.x
     );
     assert_eq!(result.position.y, 0.0);
@@ -353,7 +403,7 @@ fn step_walk_advances_toward_waypoint_without_overshoot() {
 fn step_walk_snaps_and_pops_on_arrival() {
     let target = v(0.2, 0.0, 0.0);
     let mut path = VecDeque::from([target]);
-    // budget = min(WALK_SPEED*1.0, MAX_STEP) = min(3.0, 0.9) = 0.9
+    // budget = min(WALK_SPEED*1.0, MAX_STEP) = min(2.0, 0.9) = 0.9
     // dist = 0.2 <= 0.9 -> snap to target
     let result = step_walk(v(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, &mut path, 1.0);
     assert!(
@@ -377,7 +427,7 @@ fn step_walk_consumes_multiple_short_waypoints_in_one_frame() {
 fn step_walk_caps_huge_delta() {
     let target = v(100.0, 0.0, 0.0);
     let mut path = VecDeque::from([target]);
-    // delta=100.0: budget = min(300.0, MAX_STEP_PER_FRAME=0.9) = 0.9
+    // delta=100.0: budget = min(200.0, MAX_STEP_PER_FRAME=0.9) = 0.9
     let result = step_walk(v(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, &mut path, 100.0);
     assert!(
         result.position.x <= MAX_STEP_PER_FRAME + 1e-5,

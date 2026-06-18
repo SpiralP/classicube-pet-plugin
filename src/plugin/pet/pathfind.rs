@@ -11,7 +11,7 @@ use classicube_sys::{
 pub const GROUND_STEP_TOLERANCE: f32 = 0.5; // ClassiCube StepSize (EntityComponents.c:729)
 use pathfinding::prelude::astar;
 
-pub const WALK_SPEED: f32 = 1.0; // blocks/sec
+pub const WALK_SPEED: f32 = 2.0; // blocks/sec
 pub const MAX_STEP_PER_FRAME: f32 = 0.9; // blocks; < 1 cell prevents tunneling on large delta
 pub const MAX_FALL: i32 = 3; // cells
 pub const MAX_PATH_DISTANCE: i32 = 64; // horizontal Manhattan cap before teleport fallback
@@ -105,7 +105,21 @@ pub fn can_stand<G: Grid>(g: &G, c: Cell) -> bool {
 
 /// Snap `c` down to the nearest standable cell within `MAX_FALL`, or return
 /// `None` if no such cell exists.
+///
+/// A continuous feet position floored into a partial block (slab at `N+0.5`,
+/// snow at `N+0.25`, etc.) lands `cell.y == N` -- inside that solid block, not
+/// the air cell above it. If the cell is solid, bump it up one so the partial
+/// block becomes the `cell.y - 1` support, exactly like a full block.
 fn snap_to_ground<G: Grid>(g: &G, c: Cell) -> Option<Cell> {
+    // A feet_y = N + frac (0 < frac < 1) floors to N -- the block's own cell,
+    // not the standable cell above it. Bump up so can_stand sees the right
+    // cell. Full blocks put feet at an integer y, which floors correctly (no
+    // bump needed). A block's MaxBB.y is always <= 1, so one step is enough.
+    let c = if g.is_solid(c.x, c.y, c.z) {
+        Cell { y: c.y + 1, ..c }
+    } else {
+        c
+    };
     if can_stand(g, c) {
         return Some(c);
     }
