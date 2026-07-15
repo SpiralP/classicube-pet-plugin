@@ -1,24 +1,7 @@
 use zerocopy::{FromZeros, IntoBytes};
 
 use super::*;
-
-// -- Helpers for building synthetic payloads ------------------------------
-
-fn make_define_payload(id: u8, name: &str, num_parts: u8) -> Vec<u8> {
-    let mut pkt = DefineModelPayload::new_zeroed();
-    pkt.id = id;
-    let name_bytes = name.as_bytes();
-    let len = name_bytes.len().min(64);
-    pkt.name[..len].copy_from_slice(&name_bytes[..len]);
-    pkt.num_parts = num_parts;
-    pkt.as_bytes().to_vec()
-}
-
-fn make_part_payload(id: u8) -> Vec<u8> {
-    let mut pkt = DefineModelPartPayload::new_zeroed();
-    pkt.id = id;
-    pkt.as_bytes().to_vec()
-}
+use crate::plugin::test_payloads::*;
 
 // -- parse_name -----------------------------------------------------------
 
@@ -260,4 +243,32 @@ fn undef_on_other_slot_no_revert() {
     let revert = handle_undef(&mut s, &[7]);
     assert!(!revert, "undefine of a different slot does not revert");
     assert_eq!(s.pet_slot, Some(5), "pet claim untouched");
+}
+
+// -- has_v2_payload_shape -------------------------------------------------
+
+#[test]
+fn v2_payload_shape_accepts_capture_shapes() {
+    let define = make_define_payload(3, "model_a", 2);
+    let parts = vec![make_part_payload(3), make_part_payload(3)];
+    assert!(has_v2_payload_shape(&define, &parts));
+}
+
+#[test]
+fn v2_payload_shape_rejects_malformed() {
+    let define = make_define_payload(3, "model_a", 1);
+    let part = make_part_payload(3);
+    assert!(!has_v2_payload_shape(&define, &[]), "no parts");
+    assert!(
+        !has_v2_payload_shape(&define, &[part[..100].to_vec()]),
+        "short part"
+    );
+    assert!(
+        !has_v2_payload_shape(&define[..100], &[part.clone()]),
+        "short define"
+    );
+    assert!(
+        !has_v2_payload_shape(&define, &[part.clone(), vec![]]),
+        "empty part"
+    );
 }

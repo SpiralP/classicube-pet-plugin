@@ -5,6 +5,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     ffi::CStr,
+    mem,
     rc::{Rc, Weak},
 };
 
@@ -17,7 +18,7 @@ use classicube_sys::{
 use tracing::debug;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use crate::plugin::{module::Module, pet};
+use crate::plugin::{module::Module, pet, storage::CapturedModel};
 
 thread_local!(
     // Weak handle so the command callback can reach module state without
@@ -30,26 +31,21 @@ thread_local!(
 /// DefineModel packet payload (115 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
-struct DefineModelPayload {
-    id: u8,
-    name: [u8; 64],
+pub(crate) struct DefineModelPayload {
+    pub(crate) id: u8,
+    pub(crate) name: [u8; 64],
     /// flags(1) + nameY(4) + eyeY(4) + collision(12) + pickingMin(12) + pickingMax(12) + uScale(2) + vScale(2)
     _rest: [u8; 49],
-    num_parts: u8,
+    pub(crate) num_parts: u8,
 }
 
 /// DefineModelPart v2 packet payload (166 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
-struct DefineModelPartPayload {
-    id: u8,
+pub(crate) struct DefineModelPartPayload {
+    pub(crate) id: u8,
     /// min(12) + max(12) + UVs(48) + rotOrigin(12) + rotation(12) + anims(68) + flags(1)
     _rest: [u8; 165],
-}
-
-struct CapturedModel {
-    define: Vec<u8>,
-    parts: Vec<Vec<u8>>,
 }
 
 struct InProgress {
@@ -70,6 +66,10 @@ struct State {
     // capture hooks skip them. They target pet_slot, so without this they would
     // be mistaken for a foreign collision and self-revert the pet.
     injecting: bool,
+    // Name (key into `captured`) of the custom model currently on the pet, set
+    // by the `/pet copy` captured path and cleared for built-in copies, on
+    // reset, and on free. `None` means no saved-from-capture model is active.
+    current_model: Option<String>,
 }
 
 impl Default for State {
@@ -80,6 +80,7 @@ impl Default for State {
             occupied: [false; 64],
             pet_slot: None,
             injecting: false,
+            current_model: None,
         }
     }
 }
@@ -95,7 +96,6 @@ pub struct CustomModelsModule {
 
 /// Extract the model name from a DefineModel payload, trimmed at the first
 /// NUL or space in the fixed 64-byte name field.
-#[cfg(test)]
 fn parse_name(data: &[u8]) -> String {
     let Ok(pkt) = DefineModelPayload::ref_from_bytes(data) else {
         return String::new();
@@ -351,6 +351,7 @@ impl Module for CustomModelsModule {
         s.occupied = [false; 64];
         s.pet_slot = None;
         s.injecting = false;
+        s.current_model = None;
     }
 
     fn free(&mut self) {
@@ -457,6 +458,7 @@ pub fn copy_entity_model_to_pet(entity_id: u8) -> Result<CopyOutcome, String> {
             if let Some(old) = old {
                 s.occupied[old as usize] = false;
             }
+            s.current_model = None; // built-ins are never saved
             old
         };
         if let Some(old_id) = old_slot {
@@ -472,26 +474,83 @@ pub fn copy_entity_model_to_pet(entity_id: u8) -> Result<CopyOutcome, String> {
     };
 
     // -- captured custom-model path --
+    // Delegate all injection (slot pick, pet_-name patch, replay, set_pet_model)
+    // to the single shared routine used by both `/pet copy` and `/pet load`.
+    let pet_name = apply_captured_to_pet(&define_data, &parts_data, Some(entity_id))?;
 
-    // TODO don't like this -- can we detect CPE support more robustly?
-    // Custom models v2 sets Sizes[DEFINE_MODEL_PART] to 167 during extension
-    // negotiation. Anything else means the server doesn't support them. (A
-    // captured entry implies the server sent these packets, but keep the guard
-    // so injection never runs against an unprepared handler.)
+    // Remember which captured model is now on the pet so `pet save` can persist
+    // the exact same payloads later.
+    {
+        let mut s = state.borrow_mut();
+        s.current_model = Some(original_name.clone());
+    }
+
+    let outcome = CopyOutcome {
+        entity_name,
+        model_name: original_name,
+        block_name,
+    };
+    debug!(?outcome, pet_name, "applied custom model");
+    Ok(outcome)
+}
+
+/// Whether these payloads match the v2 wire shapes this module patches. Live
+/// captures always do (the capture handlers reject other sizes); a hand-edited
+/// `pet.bin` may not, and a mis-sized part must never reach the replay, where
+/// `patch_part` would leave its id pointing at a foreign slot. Pure so it can be
+/// unit-tested without pulling the FFI in `apply_captured_to_pet` into a test.
+fn has_v2_payload_shape(define: &[u8], parts: &[Vec<u8>]) -> bool {
+    !parts.is_empty()
+        && define.len() == mem::size_of::<DefineModelPayload>()
+        && parts
+            .iter()
+            .all(|p| p.len() == mem::size_of::<DefineModelPartPayload>())
+}
+
+/// Inject a captured (un-patched) custom-model payload onto the pet, allocating
+/// a free slot under a `pet_`-prefixed name. Shared by `/pet copy` (live capture)
+/// and `/pet load` (disk load) so injection logic lives in exactly one place.
+///
+/// Returns the registered `pet_<name>` model name on success, or
+/// `Err(chat_message)` on any failure. `skin_source_id` is the in-world entity
+/// to copy the skin from; `None` for disk-loaded models (no in-world source).
+pub(crate) fn apply_captured_to_pet(
+    define_data: &[u8],
+    parts_data: &[Vec<u8>],
+    skin_source_id: Option<u8>,
+) -> Result<String, String> {
+    if !has_v2_payload_shape(define_data, parts_data) {
+        return Err("[Pet] Saved model is malformed".to_string());
+    }
+
+    let Some(state) = CUSTOM_MODELS_STATE.with_borrow(Weak::upgrade) else {
+        return Err("[Pet] Custom models module not active".to_string());
+    };
+
+    // CustomModels v2 is the only version this code can inject: parts are
+    // patched in the 166-byte v2 shape. The v2 offer is observable only as
+    // `Sizes[DEFINE_MODEL_PART]` going 104 -> 167 on ExtEntry -- ClassiCube
+    // keys its own v1/v2 branch off `customModels_Ext.serverVersion`, which is
+    // static in Protocol.c, and `Server` exposes no SupportsCustomModels flag.
+    // So "no extension" and "v1" are indistinguishable from a plugin, and both
+    // are correctly refused.
     let part_size: u16 = unsafe { Protocol.Sizes[OPCODE__OPCODE_DEFINE_MODEL_PART as usize] };
     if part_size != 167 {
         return Err("[Pet] Server does not support custom models v2".to_string());
     }
 
-    // Prepare patched payloads under a single borrow (no FFI calls in here).
-    // We release the borrow fully before injecting to avoid re-entrancy on the
-    // capture hooks' own RefCell borrows.
-    let (old_slot, new_slot, pet_name, patched_define, patched_parts) = {
+    // The (un-patched) define still carries the original model name.
+    let original_name = parse_name(define_data);
+    if original_name.is_empty() {
+        return Err("[Pet] Captured model has no name".to_string());
+    }
+
+    // Prepare patched payloads under a single borrow (no FFI in here). Release
+    // the borrow fully before injecting to avoid re-entrancy on the capture
+    // hooks' own RefCell borrows.
+    let (old_slot, _, pet_name, patched_define, patched_parts) = {
         let mut s = state.borrow_mut();
 
-        // Pet model name has a "pet_" prefix so it cannot clash in models_head
-        // with the server's same-named model (our replay is skipped via the
-        // `injecting` flag, not the name).
         let raw_pet_name = format!("pet_{original_name}");
         let pet_name: String = raw_pet_name.chars().take(64).collect();
 
@@ -505,7 +564,7 @@ pub fn copy_entity_model_to_pet(entity_id: u8) -> Result<CopyOutcome, String> {
         s.occupied[new_slot as usize] = true;
         s.pet_slot = Some(new_slot);
 
-        let patched_define = patch_define(&define_data, new_slot, &pet_name);
+        let patched_define = patch_define(define_data, new_slot, &pet_name);
         let patched_parts: Vec<Vec<u8>> =
             parts_data.iter().map(|p| patch_part(p, new_slot)).collect();
 
@@ -518,21 +577,16 @@ pub fn copy_entity_model_to_pet(entity_id: u8) -> Result<CopyOutcome, String> {
     // the collision revert). Cleared below before any further work.
     state.borrow_mut().injecting = true;
 
-    // Undefine the previous pet model slot so ClassiCube frees its vertex data.
     if let Some(old_id) = old_slot {
         undefine_slot(old_id);
     }
 
-    // Inject DefineModel (our trampoline forwards to ClassiCube, which allocates
-    // the slot; our capture hook skips it because `injecting` is set).
     let handler = unsafe { Protocol.Handlers[OPCODE__OPCODE_DEFINE_MODEL as usize] };
     if let Some(f) = handler {
         let mut payload = patched_define;
         unsafe { f(payload.as_mut_ptr()) };
     }
 
-    // Inject one DefineModelPart per part. The last part triggers
-    // ClassiCube's internal CustomModel_Register, adding it to models_head.
     let handler = unsafe { Protocol.Handlers[OPCODE__OPCODE_DEFINE_MODEL_PART as usize] };
     if let Some(f) = handler {
         for mut payload in patched_parts {
@@ -540,20 +594,26 @@ pub fn copy_entity_model_to_pet(entity_id: u8) -> Result<CopyOutcome, String> {
         }
     }
 
-    // Replay done: subsequent defines on pet_slot are foreign collisions again.
     state.borrow_mut().injecting = false;
 
-    // Apply the model to the pet and copy the source entity's resolved skin
-    // and ModelBlock (so block models carry their block id).
-    if !pet::set_pet_model(&pet_name, entity_id) {
+    let ok = match skin_source_id {
+        Some(id) => pet::set_pet_model(&pet_name, id),
+        // Disk-loaded model: no in-world source entity to copy skin from.
+        None => pet::set_pet_model_no_skin(&pet_name),
+    };
+    if !ok {
         return Err("[Pet] Pet not available (are you in a world?)".to_string());
     }
 
-    let outcome = CopyOutcome {
-        entity_name,
-        model_name: original_name,
-        block_name,
-    };
-    debug!(?outcome, pet_name, slot = new_slot, "applied custom model");
-    Ok(outcome)
+    Ok(pet_name)
+}
+
+/// Return a clone of the captured model currently on the pet (the one named by
+/// `State.current_model`), or `None` if no saved-from-capture model is active.
+/// Used by the `pet save` command.
+pub(crate) fn current_model_payload() -> Option<CapturedModel> {
+    let state = CUSTOM_MODELS_STATE.with_borrow(Weak::upgrade)?;
+    let s = state.borrow();
+    let name = s.current_model.as_ref()?;
+    s.captured.get(name).cloned()
 }

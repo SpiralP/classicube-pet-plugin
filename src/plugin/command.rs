@@ -11,7 +11,7 @@ use classicube_helpers::{
 use classicube_sys::{ENTITIES_MAX_COUNT, OwnedChatCommand, cc_string};
 use tracing::{debug, warn};
 
-use crate::plugin::{custom_models, is_plugin_active, module::Module, pet};
+use crate::plugin::{custom_models, is_plugin_active, module::Module, pet, storage};
 
 thread_local!(
     // Pinned for the whole process. `OwnedChatCommand`'s Drop frees memory
@@ -141,6 +141,73 @@ unsafe extern "C" fn execute(args: *const cc_string, args_count: c_int) {
                 chat::print("&c[Pet] No pet to move (are you in a world?)");
             }
         }
+        Some("save") => {
+            let name = args[1..].join(" ").trim().to_string();
+            if name.is_empty() {
+                chat::print(
+                    "&c[Pet] Usage: &f/client pet save <name> &e-- save the custom model \
+                     currently on your pet",
+                );
+                return;
+            }
+            match custom_models::current_model_payload() {
+                Some(model) => match storage::save_model(&name, &model) {
+                    Ok(()) => chat::print(format!("&e[Pet] Saved current model as '{name}'")),
+                    Err(e) => {
+                        warn!("{e}");
+                        chat::print(format!("&c[Pet] {e}"));
+                    }
+                },
+                None => chat::print(
+                    "&c[Pet] No custom model currently on the pet to save (copy a custom model \
+                     first; built-in models are always available)",
+                ),
+            }
+        }
+        Some("saved") => match storage::list_saved_models() {
+            Ok(list) => {
+                if list.is_empty() {
+                    chat::print("&e[Pet] No saved models");
+                } else {
+                    chat::print("&e[Pet] Saved models:");
+                    for name in list {
+                        chat::print(format!("&e[Pet]   {name}"));
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("{e}");
+                chat::print(format!("&c[Pet] {e}"));
+            }
+        },
+        Some("load") => {
+            let name = args[1..].join(" ").trim().to_string();
+            if name.is_empty() {
+                chat::print(
+                    "&c[Pet] Usage: &f/client pet load <name> &e-- load a saved model onto your \
+                     pet",
+                );
+                return;
+            }
+            match storage::load_model(&name) {
+                Ok(Some(model)) => {
+                    match custom_models::apply_captured_to_pet(&model.define, &model.parts, None) {
+                        Ok(_) => chat::print(format!(
+                            "&e[Pet] Loaded saved model '{name}' onto your pet"
+                        )),
+                        Err(msg) => {
+                            warn!("{msg}");
+                            chat::print(msg);
+                        }
+                    }
+                }
+                Ok(None) => chat::print(format!("&c[Pet] No saved model named '{name}'")),
+                Err(e) => {
+                    warn!("{e}");
+                    chat::print(format!("&c[Pet] {e}"));
+                }
+            }
+        }
         _ => {
             chat::print("&aUsage: &f/client pet here &e-- bring your pet to you");
             chat::print(
@@ -151,6 +218,11 @@ unsafe extern "C" fn execute(args: *const cc_string, args_count: c_int) {
                 "&aUsage: &f/client pet come &e-- walk your pet to you (teleports if no path or \
                  too far)",
             );
+            chat::print(
+                "&aUsage: &f/client pet save <name> &e-- save the custom model on your pet",
+            );
+            chat::print("&aUsage: &f/client pet saved &e-- list your saved models");
+            chat::print("&aUsage: &f/client pet load <name> &e-- load a saved model onto your pet");
         }
     }
 }
@@ -172,6 +244,12 @@ impl CommandModule {
                         "&eCopy an entity's model to your pet. No name copies your own model.",
                         "&aUsage: &f/client pet come",
                         "&eWalk your pet to your position. Teleports if no path or too far away.",
+                        "&aUsage: &f/client pet save <name>",
+                        "&eSave the custom model currently on your pet.",
+                        "&aUsage: &f/client pet saved",
+                        "&eList your saved models.",
+                        "&aUsage: &f/client pet load <name>",
+                        "&eLoad a saved model onto your pet.",
                     ],
                 );
                 command.register();

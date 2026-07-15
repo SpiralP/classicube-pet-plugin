@@ -5,6 +5,9 @@ pub mod module;
 pub mod pet;
 pub mod relay;
 pub mod runtime;
+pub mod storage;
+#[cfg(test)]
+pub(crate) mod test_payloads;
 
 use std::cell::RefCell;
 

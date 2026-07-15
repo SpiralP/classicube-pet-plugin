@@ -161,6 +161,21 @@ pub fn set_pet_model(model_name: &str, skin_source_id: u8) -> bool {
     true
 }
 
+/// Apply `model_name` to the pet without copying a skin from any in-world
+/// entity. Used when loading a model from disk (`/pet load`), where no source
+/// entity exists to read a skin from. The pet renders with its default texture
+/// until (if ever) a skin is supplied. Returns `false` if the pet is gone.
+pub fn set_pet_model_no_skin(model_name: &str) -> bool {
+    let Some(pet) = PET.with_borrow(Weak::upgrade) else {
+        return false;
+    };
+    pet.borrow_mut().set_model(model_name);
+    // Drop any prior owned skin texture so the new model shows its default
+    // texture rather than a stale one from a previous model.
+    skin::clear();
+    true
+}
+
 /// Teleport the pet to the local player's current position and view angles.
 /// Returns `false` if the pet is gone (between Free and the next Init) or
 /// there is no local player entity yet (e.g. at the main menu).
