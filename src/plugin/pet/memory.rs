@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests;
 
+pub(super) mod overlay;
+
 use std::collections::HashMap;
 
 use super::pathfind::{Cell, Grid};
@@ -111,6 +113,18 @@ impl Memory {
 
     pub fn is_air(&self, c: Cell) -> bool {
         self.fresh(c) == Some(Seen::Air)
+    }
+
+    /// Freshly remembered solid cells with the fraction of their TTL still
+    /// left (1.0 = just seen, 0.0 = about to be forgotten).
+    pub fn fresh_walls(&self) -> impl Iterator<Item = (Cell, f32)> + '_ {
+        self.cells.iter().filter_map(move |(&c, &(seen, at))| {
+            if seen != Seen::Solid {
+                return None;
+            }
+            let age = self.now - at;
+            (age < WALL_TTL).then_some((c, 1.0 - age / WALL_TTL))
+        })
     }
 }
 

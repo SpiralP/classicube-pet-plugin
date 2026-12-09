@@ -141,6 +141,13 @@ unsafe extern "C" fn execute(args: *const cc_string, args_count: c_int) {
                 chat::print("&c[Pet] No pet to move (are you in a world?)");
             }
         }
+        Some("overlay") => {
+            if pet::toggle_memory_overlay() {
+                chat::print("&e[Pet] Memory overlay on (green = just seen, orange = expiring)");
+            } else {
+                chat::print("&e[Pet] Memory overlay off");
+            }
+        }
         Some("save") => {
             let name = args[1..].join(" ").trim().to_string();
             if name.is_empty() {
@@ -217,6 +224,10 @@ unsafe extern "C" fn execute(args: *const cc_string, args_count: c_int) {
             chat::print(
                 "&aUsage: &f/client pet come &e-- walk your pet to you (teleports if no path or \
                  too far)",
+            );
+            chat::print(
+                "&aUsage: &f/client pet overlay &e-- toggle the debug overlay of cells the pet \
+                 remembers",
             );
             chat::print(
                 "&aUsage: &f/client pet save <name> &e-- save the custom model on your pet",

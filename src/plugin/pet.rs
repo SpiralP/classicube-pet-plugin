@@ -45,6 +45,8 @@ pub struct PetModule {
     // RAII graphics context event handlers for pet skin texture lifecycle.
     _ctx_lost: ContextLostEventHandler,
     _ctx_recreated: ContextRecreatedEventHandler,
+    // Separate handler: the debug overlay owns its own vertex buffer.
+    _overlay_lost: ContextLostEventHandler,
 }
 
 impl PetModule {
@@ -62,16 +64,23 @@ impl PetModule {
                 unsafe { original(local_player, delta, t) };
                 if let Some(pet) = weak.upgrade() {
                     pet.borrow_mut().update_and_render(delta);
+                    // Debug overlay: draw the pet's remembered cells in world
+                    // space while the 3D matrices are loaded.
+                    let pet = pet.borrow();
+                    memory::overlay::draw(&pet.memory, pet.position());
                 }
             })),
             ..Default::default()
         };
         let (ctx_lost, ctx_recreated) = skin::install_context_handlers();
+        let mut overlay_lost = ContextLostEventHandler::new();
+        overlay_lost.on(|_| memory::overlay::release_buffer());
         Self {
             hook: Some(LocalPlayerVTableHook::install(hooks)),
             pet,
             _ctx_lost: ctx_lost,
             _ctx_recreated: ctx_recreated,
+            _overlay_lost: overlay_lost,
         }
     }
 }
@@ -96,6 +105,7 @@ impl Module for PetModule {
 
     fn free(&mut self) {
         self.hook = None;
+        memory::overlay::shutdown();
         // Release the owned GPU texture and unsubscribe context handlers (done
         // automatically when _ctx_lost/_ctx_recreated drop after this fn).
         skin::clear();
@@ -178,6 +188,12 @@ pub fn set_pet_model_no_skin(model_name: &str) -> bool {
     // texture rather than a stale one from a previous model.
     skin::clear();
     true
+}
+
+/// Toggle the debug overlay that draws the cells the pet remembers. Returns
+/// the new state (true = on).
+pub fn toggle_memory_overlay() -> bool {
+    memory::overlay::toggle()
 }
 
 /// Teleport the pet to the local player's current position and view angles.
