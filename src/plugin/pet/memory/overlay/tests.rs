@@ -1,8 +1,9 @@
-use std::collections::HashSet;
-
 use classicube_sys::{PackedCol_A, PackedCol_G, PackedCol_R};
 
-use super::*;
+use super::{
+    super::{OBSERVE_DOWN, OBSERVE_RADIUS, OBSERVE_UP, Seen},
+    *,
+};
 use crate::plugin::pet::memory::WALL_TTL;
 
 fn cell(x: i32, y: i32, z: i32) -> Cell {
@@ -21,11 +22,33 @@ fn slab(min: (i32, i32, i32), max: (i32, i32, i32), step: u8) -> Slab {
     }
 }
 
-/// Memory observed from the origin with exactly `solid` reported solid.
+/// Fresh solid cells written straight into the memory. Perception is line of
+/// sight, so observing an arbitrary shape would hide most of it; these tests are
+/// about merging and drawing, not about what the pet can see (that lives in the
+/// memory tests).
 fn memory_with_solid(solid: &[(i32, i32, i32)]) -> Memory {
-    let solid: HashSet<_> = solid.iter().copied().collect();
     let mut m = Memory::new();
-    m.observe_area(cell(0, 1, 0), move |x, y, z| solid.contains(&(x, y, z)));
+    for &(x, y, z) in solid {
+        m.cells.insert(cell(x, y, z), (Seen::Solid, 0.0));
+    }
+    m
+}
+
+/// Checkerboard of fresh walls filling the observed cylinder: never merges
+/// along X, so every cell stays its own box.
+fn checkerboard() -> Memory {
+    let mut m = Memory::new();
+    let center = cell(0, 1, 0);
+    for dx in -OBSERVE_RADIUS..=OBSERVE_RADIUS {
+        for dz in -OBSERVE_RADIUS..=OBSERVE_RADIUS {
+            for dy in -OBSERVE_DOWN..=OBSERVE_UP {
+                let c = cell(center.x + dx, center.y + dy, center.z + dz);
+                if (c.x + c.y + c.z) % 2 == 0 {
+                    m.cells.insert(c, (Seen::Solid, 0.0));
+                }
+            }
+        }
+    }
     m
 }
 
@@ -95,8 +118,7 @@ fn distant_cells_are_culled() {
 fn the_render_list_is_never_overrun() {
     // A checkerboard never merges along X, so every remembered cell stays its
     // own box and the cap has to kick in.
-    let mut m = Memory::new();
-    m.observe_area(cell(0, 1, 0), |x, y, z| (x + y + z) % 2 == 0);
+    let m = checkerboard();
 
     let slabs = visible_slabs(&m, v(0.5, 1.0, 0.5));
     assert_eq!(slabs.len(), ID_COUNT);
@@ -105,8 +127,7 @@ fn the_render_list_is_never_overrun() {
 #[test]
 fn the_cap_keeps_the_nearest_slabs() {
     let center = v(0.5, 1.0, 0.5);
-    let mut m = Memory::new();
-    m.observe_area(cell(0, 1, 0), |x, y, z| (x + y + z) % 2 == 0);
+    let m = checkerboard();
 
     let mut all: Vec<f32> = merge(&m, center)
         .iter()

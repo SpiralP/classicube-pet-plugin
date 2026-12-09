@@ -3,7 +3,7 @@ mod tests;
 
 pub(super) mod overlay;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::pathfind::{Cell, Grid};
 
@@ -21,6 +21,16 @@ pub const OBSERVE_RADIUS: i32 = 6;
 pub const OBSERVE_DOWN: i32 = 2;
 /// Cells scanned above the pet's feet cell.
 pub const OBSERVE_UP: i32 = 3;
+
+/// The six face neighbours of a cell.
+const NEIGHBORS: [(i32, i32, i32); 6] = [
+    (1, 0, 0),
+    (-1, 0, 0),
+    (0, 1, 0),
+    (0, -1, 0),
+    (0, 0, 1),
+    (0, 0, -1),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Seen {
@@ -73,9 +83,18 @@ impl Memory {
     }
 
     /// Sample every cell of the cylinder centered on `center` (the pet's feet
-    /// cell) and record whether it is solid. `sample` is injected so tests never
+    /// cell) and record the ones it can see. `sample` is injected so tests never
     /// touch the world; production passes `WorldGrid::is_solid`.
+    ///
+    /// Perception is line of sight: air is only seen where nothing solid stands
+    /// between it and the pet, and a solid is only seen when it touches seen
+    /// air. The pet never maps the far side of a wall, while a wall face it can
+    /// plainly see is remembered whole -- not just the cells a center ray
+    /// happens to reach before grazing the face.
     pub fn observe_area(&mut self, center: Cell, sample: impl Fn(i32, i32, i32) -> bool) {
+        let now = self.now;
+        let mut visible_air = HashSet::new();
+        let mut solids = Vec::new();
         for dx in -OBSERVE_RADIUS..=OBSERVE_RADIUS {
             for dz in -OBSERVE_RADIUS..=OBSERVE_RADIUS {
                 for dy in -OBSERVE_DOWN..=OBSERVE_UP {
@@ -84,16 +103,40 @@ impl Memory {
                         y: center.y + dy,
                         z: center.z + dz,
                     };
-                    let seen = if sample(c.x, c.y, c.z) {
-                        Seen::Solid
-                    } else {
-                        Seen::Air
-                    };
-                    self.cells.insert(c, (seen, self.now));
+                    if c == center {
+                        continue;
+                    }
+                    if sample(c.x, c.y, c.z) {
+                        solids.push(c);
+                    } else if in_line_of_sight(center, c, &sample) {
+                        visible_air.insert(c);
+                    }
                 }
             }
         }
-        self.next_observe = self.now + OBSERVE_INTERVAL;
+        // The pet always knows the cell it stands in, even when embedded in a
+        // block -- where nothing else is visible.
+        if sample(center.x, center.y, center.z) {
+            self.cells.insert(center, (Seen::Solid, now));
+        } else {
+            visible_air.insert(center);
+        }
+        for c in solids {
+            let touches_seen_air = NEIGHBORS.iter().any(|&(ox, oy, oz)| {
+                visible_air.contains(&Cell {
+                    x: c.x + ox,
+                    y: c.y + oy,
+                    z: c.z + oz,
+                })
+            });
+            if touches_seen_air {
+                self.cells.insert(c, (Seen::Solid, now));
+            }
+        }
+        for c in visible_air {
+            self.cells.insert(c, (Seen::Air, now));
+        }
+        self.next_observe = now + OBSERVE_INTERVAL;
     }
 
     pub fn sweep_due(&self) -> bool {
@@ -131,6 +174,56 @@ impl Memory {
             let age = self.now - at;
             (age < WALL_TTL).then_some((c, 1.0 - age / WALL_TTL))
         })
+    }
+}
+
+/// Whether `to` is in `from`'s line of sight: the cells between the two centers
+/// are walked (Amanatides & Woo voxel traversal) and any solid one blocks the
+/// view. Neither endpoint is tested, so a solid target is not hidden by itself
+/// and the pet can be embedded in a block and still see out.
+fn in_line_of_sight(from: Cell, to: Cell, is_solid: impl Fn(i32, i32, i32) -> bool) -> bool {
+    // Ray parameter in 0..=1 between the two centers: `first` is where the first
+    // cell boundary on that axis is crossed, `delta` the distance between
+    // boundaries.
+    fn axis(d: i32) -> (f32, f32) {
+        if d == 0 {
+            return (f32::INFINITY, f32::INFINITY);
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "cell distances are a few cells and exact in f32"
+        )]
+        let n = d.unsigned_abs() as f32;
+        (0.5 / n, 1.0 / n)
+    }
+
+    let (dx, dy, dz) = (to.x - from.x, to.y - from.y, to.z - from.z);
+    let (mut tx, dtx) = axis(dx);
+    let (mut ty, dty) = axis(dy);
+    let (mut tz, dtz) = axis(dz);
+    let (sx, sy, sz) = (dx.signum(), dy.signum(), dz.signum());
+    let (mut x, mut y, mut z) = (from.x, from.y, from.z);
+
+    // Each iteration crosses one boundary, so the target is reached after
+    // |dx| + |dy| + |dz| steps at most; with all three zero it is the very first
+    // check.
+    loop {
+        if tx <= ty && tx <= tz {
+            x += sx;
+            tx += dtx;
+        } else if ty <= tz {
+            y += sy;
+            ty += dty;
+        } else {
+            z += sz;
+            tz += dtz;
+        }
+        if (x, y, z) == (to.x, to.y, to.z) {
+            return true;
+        }
+        if is_solid(x, y, z) {
+            return false;
+        }
     }
 }
 

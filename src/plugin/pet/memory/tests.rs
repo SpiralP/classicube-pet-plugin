@@ -74,9 +74,10 @@ fn sweep_drops_only_stale_entries() {
     let mut m = Memory::new();
     let near = cell(0, 1, 0);
     let far = cell(100, 1, 0);
-    m.observe_area(near, |_, _, _| true);
+    // All air: nothing occludes, so every cell of the cylinder is seen.
+    m.observe_area(near, |_, _, _| false);
     m.advance(50.0);
-    m.observe_area(far, |_, _, _| true); // disjoint cylinder
+    m.observe_area(far, |_, _, _| false); // disjoint cylinder
     assert_eq!(m.cells.len(), 2 * scan_len());
 
     m.advance(WALL_TTL - 50.0 + 0.1); // first scan is now stale
@@ -88,7 +89,7 @@ fn sweep_drops_only_stale_entries() {
         "only the stale scan is reclaimed"
     );
     assert!(!m.cells.contains_key(&near));
-    assert!(m.is_wall(far));
+    assert!(m.is_air(far));
     assert!(!m.sweep_due());
 }
 
@@ -97,9 +98,10 @@ fn observe_area_covers_exact_cylinder() {
     let mut m = Memory::new();
     m.advance(1.0);
     let center = cell(10, 20, 30);
-    let seen = RefCell::new(Vec::new());
+    // Line-of-sight rays re-sample cells, so count each sampled cell once.
+    let seen = RefCell::new(HashSet::new());
     m.observe_area(center, |x, y, z| {
-        seen.borrow_mut().push((x, y, z));
+        seen.borrow_mut().insert((x, y, z));
         false
     });
     let seen = seen.into_inner();
@@ -117,6 +119,49 @@ fn observe_area_covers_exact_cylinder() {
     assert!(!m.observe_due(), "scan schedule is pushed out");
     m.advance(OBSERVE_INTERVAL);
     assert!(m.observe_due());
+}
+
+#[test]
+fn observe_area_does_not_see_through_walls() {
+    let mut m = Memory::new();
+    let center = cell(0, 1, 0);
+    let wall = cell(2, 1, 0);
+    let behind = cell(3, 1, 0);
+    m.observe_area(center, |x, y, z| (x, y, z) == (wall.x, wall.y, wall.z));
+
+    assert!(m.is_wall(wall), "the wall itself is seen");
+    assert!(!m.is_wall(behind), "a wall hides what is behind it");
+    assert!(
+        !m.is_air(behind),
+        "hidden cells stay unknown, not remembered as air"
+    );
+    assert!(m.is_air(cell(3, 1, 2)), "sight goes around the wall");
+}
+
+#[test]
+fn a_visible_wall_face_is_remembered_whole() {
+    // Wall face at x == 2, z == 0..=3, two high, seen from (0, 1, 0). The
+    // farther cells are only grazed by their own center ray, so the seen-air
+    // neighbour rule has to remember the whole face.
+    let wall: Vec<(i32, i32, i32)> = (0..=3).flat_map(|z| [(2, 1, z), (2, 2, z)]).collect();
+    let mut m = Memory::new();
+    m.observe_area(cell(0, 1, 0), |x, y, z| wall.contains(&(x, y, z)));
+
+    for &(x, y, z) in &wall {
+        assert!(m.is_wall(cell(x, y, z)), "({x}, {y}, {z}) not remembered");
+    }
+}
+
+#[test]
+fn a_wall_behind_a_wall_stays_unknown() {
+    let mut m = Memory::new();
+    m.observe_area(cell(0, 1, 0), |x, y, _| (x == 2 || x == 3) && y == 1);
+
+    assert!(m.is_wall(cell(2, 1, 0)));
+    assert!(
+        !m.is_wall(cell(3, 1, 0)) && !m.is_air(cell(3, 1, 0)),
+        "the second wall layer is hidden by the first"
+    );
 }
 
 #[test]
