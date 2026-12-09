@@ -226,13 +226,19 @@ impl Nav {
 /// route stops at the mapped cell nearest the goal -- the frontier the pet
 /// creeps toward, one observation radius at a time. `None` when there is no
 /// path, the pet is already at the goal, or nothing mapped is closer to it.
+///
+/// The start cell is dropped: the pet is already standing in it (a replan can
+/// land mid-block, past its center), and walking back to its center first sends
+/// the pet backwards for a frame. Every following waypoint is a cardinal
+/// neighbour, so the straight line from anywhere in the start cell to the next
+/// one stays inside that cell or the neighbour -- no corner cutting.
 pub(super) fn plan(memory: &Memory, me: Cell, goal: Cell) -> Option<VecDeque<Vec3>> {
     let grid = MemoryGrid(memory);
     let path = find_path(&grid, me, goal, MAX_EXPLORED_NODES).or_else(|| {
         let frontier = frontier(&grid, memory, goal)?;
         find_path(&grid, me, frontier, MAX_EXPLORED_NODES)
     })?;
-    (path.len() >= 2).then(|| waypoints(&path))
+    (path.len() >= 2).then(|| waypoints(&path[1..]))
 }
 
 /// The mapped, standable cell nearest `goal`: where the pet walks when the goal

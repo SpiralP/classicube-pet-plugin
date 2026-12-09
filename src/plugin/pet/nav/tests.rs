@@ -1,5 +1,8 @@
 use super::*;
-use crate::plugin::pet::memory::{FOV_DEGREES, WALL_TTL};
+use crate::plugin::pet::{
+    memory::{FOV_DEGREES, WALL_TTL},
+    pathfind::step_walk,
+};
 
 fn cell(x: i32, y: i32, z: i32) -> Cell {
     Cell { x, y, z }
@@ -366,8 +369,33 @@ fn forgotten_wall_restores_the_direct_route() {
     nav.update(me, Some(owner), &m);
 
     let cells = path_cells(&nav);
-    assert_eq!(cells.len(), 5, "expected the direct route: {cells:?}");
+    assert_eq!(cells.len(), 4, "expected the direct route: {cells:?}");
     assert!(cells.iter().all(|c| c.z == 2 && c.y == 1), "{cells:?}");
+}
+
+#[test]
+fn a_replan_mid_block_does_not_walk_back_to_the_cell_center() {
+    let m = memory_with(&[]);
+    let me = cell(0, 1, 0);
+    // Already past its own cell's center, walking over it toward +x.
+    let mid = Vec3 {
+        x: 0.9,
+        y: 1.0,
+        z: 0.5,
+    };
+    let mut path = plan(&m, me, cell(4, 1, 0)).expect("open ground");
+    assert_eq!(
+        Cell::from_pos(*path.front().unwrap()),
+        cell(1, 1, 0),
+        "the plan starts at the next cell, not the one under the pet"
+    );
+
+    let moved = step_walk(mid, 0.0, 0.0, 0.0, &mut path, 0.1);
+    assert!(
+        moved.position.x > mid.x,
+        "replan mid-block stepped backwards: {:?}",
+        moved.position
+    );
 }
 
 // ---------------------------------------------------------------------------
