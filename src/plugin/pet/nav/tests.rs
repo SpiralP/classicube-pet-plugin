@@ -91,7 +91,7 @@ fn close_owner_is_idle_until_the_resume_distance() {
     assert_eq!(nav.follow_action(me, cell(1, 1, 1), &m), FollowAction::Idle);
     assert!(nav.follow_idle);
     // Hysteresis: still idle inside the resume distance.
-    assert_eq!(nav.follow_action(me, cell(4, 1, 4), &m), FollowAction::Idle);
+    assert_eq!(nav.follow_action(me, cell(3, 1, 2), &m), FollowAction::Idle);
     // Past it: back to work.
     assert_eq!(
         nav.follow_action(me, cell(0, 1, 7), &m),

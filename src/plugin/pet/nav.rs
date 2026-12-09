@@ -13,10 +13,10 @@ use super::{
 /// Seconds between follow replans.
 pub const FOLLOW_REPLAN_INTERVAL: f32 = 0.5;
 /// Horizontal cell distance at which the pet stops closing in on the owner.
-pub const FOLLOW_STOP_DISTANCE: f32 = 2.0;
+pub const FOLLOW_STOP_DISTANCE: f32 = 1.5;
 /// Once stopped, the pet stays put until the owner is farther than this --
 /// hysteresis so the pet does not jitter around the stop distance.
-pub const FOLLOW_RESUME_DISTANCE: f32 = 6.0;
+pub const FOLLOW_RESUME_DISTANCE: f32 = 4.0;
 /// Seconds without a path before the pet gives up and teleports to the owner.
 pub const FOLLOW_STUCK_TELEPORT: f32 = 10.0;
 /// Vertical cells the owner may be above the pet before teleports are refused.
@@ -82,6 +82,7 @@ impl Nav {
         *self = Self::new();
     }
 
+    #[cfg(test)]
     pub fn is_walking(&self) -> bool {
         !self.walk_path.is_empty()
     }
