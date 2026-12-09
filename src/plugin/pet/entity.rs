@@ -211,8 +211,10 @@ impl PetEntity {
             return;
         }
         let feet = Cell::from_pos(self.entity.Position);
-        self.memory
-            .observe_area(feet, |x, y, z| super::pathfind::WorldGrid.is_solid(x, y, z));
+        let yaw = self.entity.Yaw;
+        self.memory.observe_area(feet, yaw, |x, y, z| {
+            super::pathfind::WorldGrid.is_solid(x, y, z)
+        });
     }
 }
 

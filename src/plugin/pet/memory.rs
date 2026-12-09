@@ -21,6 +21,9 @@ pub const OBSERVE_RADIUS: i32 = 6;
 pub const OBSERVE_DOWN: i32 = 2;
 /// Cells scanned above the pet's feet cell.
 pub const OBSERVE_UP: i32 = 3;
+/// Horizontal field of view of the pet's perception, in degrees. It only maps
+/// what it faces; the column it stands in is always in view.
+pub const FOV_DEGREES: f32 = 90.0;
 
 /// The six face neighbours of a cell.
 const NEIGHBORS: [(i32, i32, i32); 6] = [
@@ -86,17 +89,38 @@ impl Memory {
     /// cell) and record the ones it can see. `sample` is injected so tests never
     /// touch the world; production passes `WorldGrid::is_solid`.
     ///
+    /// Only cells inside a `FOV_DEGREES` horizontal cone around `yaw`
+    /// (degrees, ClassiCube convention: `(sin yaw, -cos yaw)` is forward --
+    /// `Vec3_GetDirVector`) are in view, so the pet is blind behind itself.
+    ///
     /// Perception is line of sight: air is only seen where nothing solid stands
     /// between it and the pet, and a solid is only seen when it touches seen
     /// air. The pet never maps the far side of a wall, while a wall face it can
     /// plainly see is remembered whole -- not just the cells a center ray
     /// happens to reach before grazing the face.
-    pub fn observe_area(&mut self, center: Cell, sample: impl Fn(i32, i32, i32) -> bool) {
+    pub fn observe_area(&mut self, center: Cell, yaw: f32, sample: impl Fn(i32, i32, i32) -> bool) {
         let now = self.now;
+        let (sin, cos) = yaw.to_radians().sin_cos();
+        let (fwd_x, fwd_z) = (sin, -cos);
+        let fov_cos = (FOV_DEGREES * 0.5).to_radians().cos();
+        let in_fov = |dx: i32, dz: i32| {
+            if dx == 0 && dz == 0 {
+                return true;
+            }
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "cell offsets are a few cells and exact in f32"
+            )]
+            let (dx, dz) = (dx as f32, dz as f32);
+            dx * fwd_x + dz * fwd_z >= (dx * dx + dz * dz).sqrt() * fov_cos
+        };
         let mut visible_air = HashSet::new();
         let mut solids = Vec::new();
         for dx in -OBSERVE_RADIUS..=OBSERVE_RADIUS {
             for dz in -OBSERVE_RADIUS..=OBSERVE_RADIUS {
+                if !in_fov(dx, dz) {
+                    continue;
+                }
                 for dy in -OBSERVE_DOWN..=OBSERVE_UP {
                     let c = Cell {
                         x: center.x + dx,

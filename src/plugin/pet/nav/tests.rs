@@ -18,14 +18,14 @@ fn wp(c: Cell) -> Vec3 {
     pos(c)
 }
 
-/// Memory observed from (0,1,0): solid floor at `y == 0` everywhere, plus the
-/// given solid cells.
+/// Memory observed from (0,1,0) in every direction: solid floor at `y == 0`
+/// everywhere, plus the given solid cells.
 fn memory_with(walls: &[(i32, i32, i32)]) -> Memory {
     let mut m = Memory::new();
-    let walls = walls.to_vec();
-    m.observe_area(cell(0, 1, 0), move |x, y, z| {
-        y == 0 || walls.contains(&(x, y, z))
-    });
+    let sample = move |x, y, z| y == 0 || walls.contains(&(x, y, z));
+    for yaw in [22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5] {
+        m.observe_area(cell(0, 1, 0), yaw, &sample);
+    }
     m
 }
 

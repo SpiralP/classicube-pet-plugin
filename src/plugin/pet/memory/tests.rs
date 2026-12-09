@@ -7,9 +7,18 @@ fn cell(x: i32, y: i32, z: i32) -> Cell {
     Cell { x, y, z }
 }
 
-/// Cells touched by one `observe_area` call.
+/// Cells touched by one all-round scan.
 fn scan_len() -> usize {
     ((2 * OBSERVE_RADIUS + 1).pow(2) * (OBSERVE_DOWN + OBSERVE_UP + 1)) as usize
+}
+
+/// Observe from `center` in every direction. The cones are offset so no integer
+/// cell direction sits exactly on a cone edge; tests that are not about the
+/// field of view want the whole cylinder seen.
+fn observe_all(m: &mut Memory, center: Cell, sample: impl Fn(i32, i32, i32) -> bool) {
+    for yaw in [22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5] {
+        m.observe_area(center, yaw, &sample);
+    }
 }
 
 /// A memory observed from one spot: solid floor at `y == 0` everywhere, plus
@@ -17,7 +26,7 @@ fn scan_len() -> usize {
 fn room_with_walls(walls: &[(i32, i32, i32)]) -> Memory {
     let walls: HashSet<(i32, i32, i32)> = walls.iter().copied().collect();
     let mut m = Memory::new();
-    m.observe_area(cell(2, 1, 2), move |x, y, z| {
+    observe_all(&mut m, cell(2, 1, 2), move |x, y, z| {
         y == 0 || walls.contains(&(x, y, z))
     });
     m
@@ -31,12 +40,12 @@ fn room_with_walls(walls: &[(i32, i32, i32)]) -> Memory {
 fn observe_solid_then_air_flips_state() {
     let mut m = Memory::new();
     let c = cell(0, 1, 0);
-    m.observe_area(c, |_, _, _| true);
+    observe_all(&mut m, c, |_, _, _| true);
     assert!(m.is_wall(c));
     assert!(!m.is_air(c));
 
     m.advance(OBSERVE_INTERVAL);
-    m.observe_area(c, |_, _, _| false);
+    observe_all(&mut m, c, |_, _, _| false);
     assert!(!m.is_wall(c));
     assert!(m.is_air(c));
 }
@@ -45,7 +54,7 @@ fn observe_solid_then_air_flips_state() {
 fn wall_expires_after_ttl() {
     let mut m = Memory::new();
     let c = cell(0, 1, 0);
-    m.observe_area(c, |_, _, _| true);
+    observe_all(&mut m, c, |_, _, _| true);
     m.advance(WALL_TTL - 0.1);
     assert!(m.is_wall(c));
     m.advance(0.2);
@@ -60,9 +69,9 @@ fn wall_expires_after_ttl() {
 fn reobservation_refreshes_timestamp() {
     let mut m = Memory::new();
     let c = cell(0, 1, 0);
-    m.observe_area(c, |_, _, _| true);
+    observe_all(&mut m, c, |_, _, _| true);
     m.advance(40.0);
-    m.observe_area(c, |_, _, _| true);
+    observe_all(&mut m, c, |_, _, _| true);
     m.advance(WALL_TTL - 0.1); // 59.9 s since the refresh
     assert!(m.is_wall(c));
     m.advance(0.2);
@@ -75,9 +84,9 @@ fn sweep_drops_only_stale_entries() {
     let near = cell(0, 1, 0);
     let far = cell(100, 1, 0);
     // All air: nothing occludes, so every cell of the cylinder is seen.
-    m.observe_area(near, |_, _, _| false);
+    observe_all(&mut m, near, |_, _, _| false);
     m.advance(50.0);
-    m.observe_area(far, |_, _, _| false); // disjoint cylinder
+    observe_all(&mut m, far, |_, _, _| false); // disjoint cylinder
     assert_eq!(m.cells.len(), 2 * scan_len());
 
     m.advance(WALL_TTL - 50.0 + 0.1); // first scan is now stale
@@ -100,7 +109,7 @@ fn observe_area_covers_exact_cylinder() {
     let center = cell(10, 20, 30);
     // Line-of-sight rays re-sample cells, so count each sampled cell once.
     let seen = RefCell::new(HashSet::new());
-    m.observe_area(center, |x, y, z| {
+    observe_all(&mut m, center, |x, y, z| {
         seen.borrow_mut().insert((x, y, z));
         false
     });
@@ -122,12 +131,45 @@ fn observe_area_covers_exact_cylinder() {
 }
 
 #[test]
+fn observe_area_only_sees_the_fov_cone() {
+    let mut m = Memory::new();
+    // Yaw 90 faces +X: forward is (sin 90, -cos 90) = (1, 0).
+    m.observe_area(cell(0, 1, 0), 90.0, |_, _, _| false);
+
+    assert!(m.is_air(cell(4, 1, 0)), "straight ahead is seen");
+    assert!(
+        m.is_air(cell(4, 1, 3)),
+        "37 degrees off the axis is in view"
+    );
+    assert!(m.is_air(cell(0, 4, 0)), "the column it stands in");
+    assert!(!m.is_air(cell(3, 1, 4)), "53 degrees off is out of view");
+    assert!(!m.is_air(cell(-4, 1, 0)), "nothing behind the pet");
+}
+
+#[test]
+fn observe_area_follows_the_facing() {
+    let mut m = Memory::new();
+    let center = cell(0, 1, 0);
+
+    m.observe_area(center, 0.0, |_, _, _| false);
+    assert!(m.is_air(cell(0, 1, -4)), "yaw 0 faces -Z");
+    assert!(!m.is_air(cell(0, 1, 4)), "yaw 0 is blind to +Z");
+
+    m.clear();
+    m.observe_area(center, 180.0, |_, _, _| false);
+    assert!(m.is_air(cell(0, 1, 4)), "yaw 180 faces +Z");
+    assert!(!m.is_air(cell(0, 1, -4)));
+}
+
+#[test]
 fn observe_area_does_not_see_through_walls() {
     let mut m = Memory::new();
     let center = cell(0, 1, 0);
     let wall = cell(2, 1, 0);
     let behind = cell(3, 1, 0);
-    m.observe_area(center, |x, y, z| (x, y, z) == (wall.x, wall.y, wall.z));
+    observe_all(&mut m, center, |x, y, z| {
+        (x, y, z) == (wall.x, wall.y, wall.z)
+    });
 
     assert!(m.is_wall(wall), "the wall itself is seen");
     assert!(!m.is_wall(behind), "a wall hides what is behind it");
@@ -145,7 +187,7 @@ fn a_visible_wall_face_is_remembered_whole() {
     // neighbour rule has to remember the whole face.
     let wall: Vec<(i32, i32, i32)> = (0..=3).flat_map(|z| [(2, 1, z), (2, 2, z)]).collect();
     let mut m = Memory::new();
-    m.observe_area(cell(0, 1, 0), |x, y, z| wall.contains(&(x, y, z)));
+    observe_all(&mut m, cell(0, 1, 0), |x, y, z| wall.contains(&(x, y, z)));
 
     for &(x, y, z) in &wall {
         assert!(m.is_wall(cell(x, y, z)), "({x}, {y}, {z}) not remembered");
@@ -155,7 +197,9 @@ fn a_visible_wall_face_is_remembered_whole() {
 #[test]
 fn a_wall_behind_a_wall_stays_unknown() {
     let mut m = Memory::new();
-    m.observe_area(cell(0, 1, 0), |x, y, _| (x == 2 || x == 3) && y == 1);
+    observe_all(&mut m, cell(0, 1, 0), |x, y, _| {
+        (x == 2 || x == 3) && y == 1
+    });
 
     assert!(m.is_wall(cell(2, 1, 0)));
     assert!(
@@ -168,7 +212,7 @@ fn a_wall_behind_a_wall_stays_unknown() {
 fn clear_forgets_everything() {
     let mut m = Memory::new();
     let c = cell(0, 1, 0);
-    m.observe_area(c, |_, _, _| true);
+    observe_all(&mut m, c, |_, _, _| true);
     m.clear();
     assert!(!m.is_wall(c));
     assert!(m.cells.is_empty());
@@ -183,7 +227,9 @@ fn memory_grid_is_optimistic() {
     let mut m = Memory::new();
     let center = cell(0, 1, 0);
     let wall = cell(2, 1, 0);
-    m.observe_area(center, |x, y, z| (x, y, z) == (wall.x, wall.y, wall.z));
+    observe_all(&mut m, center, |x, y, z| {
+        (x, y, z) == (wall.x, wall.y, wall.z)
+    });
     let g = MemoryGrid(&m);
 
     // Remembered wall: blocks the body, and is a valid floor.
@@ -273,12 +319,9 @@ fn remembered_pit_is_not_a_floor() {
     // Hole at (5, 5): the whole observed band there is air, so the pet knows
     // it cannot stand above it and cannot climb out if it went in.
     let mut m = Memory::new();
-    m.observe_area(
-        cell(5, 1, 5),
-        |x, y, z| {
-            if (x, z) == (5, 5) { false } else { y == 0 }
-        },
-    );
+    observe_all(&mut m, cell(5, 1, 5), |x, y, z| {
+        if (x, z) == (5, 5) { false } else { y == 0 }
+    });
     let g = MemoryGrid(&m);
     assert!(
         !g.has_floor(5, 0, 5),
