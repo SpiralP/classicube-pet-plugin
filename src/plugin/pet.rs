@@ -282,25 +282,19 @@ pub fn walk_pet_to_player() -> bool {
     }
 
     // Plan over the pet's own decaying memory, not the omniscient world grid:
-    // only walls it has personally seen block the route. Scoped so the borrow
-    // is released before `set_walk_path` below.
+    // it only walks ground it has personally seen, creeping toward the player
+    // when they are past it. Scoped so the borrow is released before
+    // `set_walk_path` below.
     let found = {
         let pet = pet.borrow();
-        pathfind::find_path(
-            &memory::MemoryGrid(&pet.memory),
-            pet_cell,
-            goal_cell,
-            pathfind::MAX_EXPLORED_NODES,
-        )
+        nav::plan(&pet.memory, pet_cell, goal_cell)
     };
     match found {
-        Some(cells) if cells.len() >= 2 => {
-            pet.borrow_mut().set_walk_path(pathfind::waypoints(&cells));
+        Some(path) => {
+            pet.borrow_mut().set_walk_path(path);
             true
         }
-        // Pet is already at the goal cell; nothing meaningful to walk.
-        Some(_) => true,
-        // No path found (walled off, fell out of search budget, etc.).
+        // No path found (walled off, out of mapped ground, search budget).
         None => {
             debug!(
                 pet_cell = ?pet_cell,

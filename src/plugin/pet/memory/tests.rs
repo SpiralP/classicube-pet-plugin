@@ -21,16 +21,22 @@ fn observe_all(m: &mut Memory, center: Cell, sample: impl Fn(i32, i32, i32) -> b
     }
 }
 
-/// A memory observed from one spot: solid floor at `y == 0` everywhere, plus
-/// the given solid cells.
-fn room_with_walls(walls: &[(i32, i32, i32)]) -> Memory {
+/// A memory observed from each of `spots` (as a pet that walked between them):
+/// solid floor at `y == 0` everywhere, plus the given solid cells.
+fn room_with_walls(spots: &[Cell], walls: &[(i32, i32, i32)]) -> Memory {
     let walls: HashSet<(i32, i32, i32)> = walls.iter().copied().collect();
     let mut m = Memory::new();
-    observe_all(&mut m, cell(2, 1, 2), move |x, y, z| {
-        y == 0 || walls.contains(&(x, y, z))
-    });
+    for &spot in spots {
+        observe_all(&mut m, spot, |x, y, z| y == 0 || walls.contains(&(x, y, z)));
+    }
     m
 }
+
+/// A 2-high wall: too tall to climb, so a route must go around it.
+const WALL: [(i32, i32, i32); 2] = [(2, 1, 2), (2, 2, 2)];
+/// The pet's start, plus one step aside so the wall's shadow does not hide the
+/// goal and the way around it.
+const SPOTS: [Cell; 2] = [Cell { x: 0, y: 1, z: 2 }, Cell { x: 0, y: 1, z: 0 }];
 
 // ---------------------------------------------------------------------------
 // observation + decay
@@ -223,7 +229,7 @@ fn clear_forgets_everything() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn memory_grid_is_optimistic() {
+fn memory_grid_only_walks_mapped_air() {
     let mut m = Memory::new();
     let center = cell(0, 1, 0);
     let wall = cell(2, 1, 0);
@@ -240,8 +246,9 @@ fn memory_grid_is_optimistic() {
     assert!(!g.is_solid(center.x, center.y, center.z));
     assert!(!g.has_floor(center.x, center.y, center.z));
 
-    // Unmapped cell: passable and assumed to have ground.
-    assert!(!g.is_solid(500, 1, 500));
+    // Unmapped cell: not walkable, but assumed to have ground -- the pet will
+    // not plan through it, and does not treat it as a pit either.
+    assert!(g.is_solid(500, 1, 500));
     assert!(g.has_floor(500, 1, 500));
 }
 
@@ -251,15 +258,7 @@ fn memory_grid_is_optimistic() {
 
 #[test]
 fn planner_routes_around_remembered_wall() {
-    // 2-high wall so the pet cannot climb over it; it must go around.
-    let m = room_with_walls(&[
-        (2, 1, 1),
-        (2, 2, 1),
-        (2, 1, 2),
-        (2, 2, 2),
-        (2, 1, 3),
-        (2, 2, 3),
-    ]);
+    let m = room_with_walls(&SPOTS, &WALL);
     let path = find_path(
         &MemoryGrid(&m),
         cell(0, 1, 2),
@@ -269,22 +268,18 @@ fn planner_routes_around_remembered_wall() {
     .expect("expected a path around the remembered wall");
 
     assert!(
-        !path.iter().any(|c| c.x == 2 && (1..=3).contains(&c.z)),
+        !path.iter().any(|c| (c.x, c.z) == (2, 2)),
         "path must not cross the remembered wall: {path:?}"
     );
 }
 
 #[test]
 fn forgotten_wall_opens_the_direct_route() {
-    let mut m = room_with_walls(&[
-        (2, 1, 1),
-        (2, 2, 1),
-        (2, 1, 2),
-        (2, 2, 2),
-        (2, 1, 3),
-        (2, 2, 3),
-    ]);
+    let mut m = room_with_walls(&SPOTS, &WALL);
+    // Forget everything, then re-observe the start with the wall gone: the wall
+    // cells are now seen as air, so the direct route opens.
     m.advance(WALL_TTL + 0.1);
+    observe_all(&mut m, cell(0, 1, 2), |_, y, _| y == 0);
 
     let path = find_path(
         &MemoryGrid(&m),
@@ -300,7 +295,8 @@ fn forgotten_wall_opens_the_direct_route() {
 }
 
 #[test]
-fn planner_crosses_unmapped_ground() {
+fn planner_refuses_unmapped_ground() {
+    // Nothing seen at all: no ground to plan over.
     let m = Memory::new();
     assert!(
         find_path(
@@ -309,8 +305,21 @@ fn planner_crosses_unmapped_ground() {
             cell(4, 1, 4),
             MAX_EXPLORED_NODES
         )
-        .is_some(),
-        "unmapped ground is assumed standable"
+        .is_none(),
+        "unmapped ground is not walkable"
+    );
+
+    // Goal outside the mapped disc: unreachable, so the follow loop plans to
+    // the frontier instead. A goal inside it still works.
+    let m = room_with_walls(&[cell(2, 1, 2)], &[]);
+    let g = MemoryGrid(&m);
+    assert!(
+        find_path(&g, cell(2, 1, 2), cell(20, 1, 2), MAX_EXPLORED_NODES).is_none(),
+        "the goal is beyond known space"
+    );
+    assert!(
+        find_path(&g, cell(2, 1, 2), cell(6, 1, 2), MAX_EXPLORED_NODES).is_some(),
+        "a mapped goal is reachable"
     );
 }
 

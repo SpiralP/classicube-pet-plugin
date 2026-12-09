@@ -18,14 +18,20 @@ fn wp(c: Cell) -> Vec3 {
     pos(c)
 }
 
+/// Observe from `center` in every direction, so the whole cylinder is seen.
+fn observe_all(m: &mut Memory, center: Cell, sample: impl Fn(i32, i32, i32) -> bool) {
+    for yaw in [22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5] {
+        m.observe_area(center, yaw, &sample);
+    }
+}
+
 /// Memory observed from (0,1,0) in every direction: solid floor at `y == 0`
 /// everywhere, plus the given solid cells.
 fn memory_with(walls: &[(i32, i32, i32)]) -> Memory {
     let mut m = Memory::new();
-    let sample = move |x, y, z| y == 0 || walls.contains(&(x, y, z));
-    for yaw in [22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5] {
-        m.observe_area(cell(0, 1, 0), yaw, &sample);
-    }
+    observe_all(&mut m, cell(0, 1, 0), move |x, y, z| {
+        y == 0 || walls.contains(&(x, y, z))
+    });
     m
 }
 
@@ -307,7 +313,10 @@ fn forgotten_wall_restores_the_direct_route() {
         "wall detour first: {cells:?}"
     );
 
-    m.advance(WALL_TTL + 0.1); // the wall is forgotten, along with the timer
+    // The wall is forgotten, along with everything else; re-seeing the spot
+    // with the wall gone makes the direct route mapped air again.
+    m.advance(WALL_TTL + 0.1);
+    observe_all(&mut m, cell(0, 1, 0), |_, y, _| y == 0);
     nav.update(me, Some(owner), &m);
 
     let cells = path_cells(&nav);
@@ -340,7 +349,7 @@ fn pet_parks_next_to_the_owner_and_stays_put() {
 
 #[test]
 fn pet_walks_again_once_the_owner_is_far_enough() {
-    let mut m = memory_with(&[]);
+    let m = memory_with(&[]);
     let mut nav = Nav::new();
     let me = pos(cell(0, 1, 0));
     nav.set_follow(true);
@@ -351,5 +360,29 @@ fn pet_walks_again_once_the_owner_is_far_enough() {
     let owner = cell(0, 1, 8);
     nav.update(me, Some(owner), &m);
     assert_eq!(nav.follow_goal, Some(owner), "follow resumes");
-    assert_eq!(Cell::from_pos(*nav.walk_path.back().unwrap()), owner);
+    // The owner is past the mapped disc, so the walk stops at its edge.
+    assert_eq!(
+        Cell::from_pos(*nav.walk_path.back().unwrap()),
+        cell(0, 1, 6)
+    );
+}
+
+#[test]
+fn the_plan_only_walks_mapped_ground() {
+    let m = memory_with(&[]);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+    // The owner is far outside the pet's 6-cell mapping radius.
+    nav.update(pos(cell(0, 1, 0)), Some(cell(20, 1, 0)), &m);
+
+    let cells = path_cells(&nav);
+    assert!(cells.len() >= 2, "{cells:?}");
+    for &c in &cells {
+        assert!(m.is_air(c), "planned over unmapped cell {c:?}");
+    }
+    assert_eq!(
+        cells.last().copied(),
+        Some(cell(6, 1, 0)),
+        "stops at the frontier"
+    );
 }

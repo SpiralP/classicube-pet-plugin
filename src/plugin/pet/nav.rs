@@ -7,7 +7,7 @@ use classicube_sys::Vec3;
 
 use super::{
     memory::{Memory, MemoryGrid},
-    pathfind::{Cell, MAX_EXPLORED_NODES, MAX_PATH_DISTANCE, find_path, waypoints},
+    pathfind::{Cell, MAX_EXPLORED_NODES, MAX_PATH_DISTANCE, can_stand, find_path, waypoints},
 };
 
 /// Seconds between follow replans.
@@ -193,8 +193,25 @@ impl Nav {
 }
 
 /// A* over the pet's memory from `me` to `goal`, as world-space waypoints.
-/// `None` when there is no path, or the pet is already at the goal.
-fn plan(memory: &Memory, me: Cell, goal: Cell) -> Option<VecDeque<Vec3>> {
-    let path = find_path(&MemoryGrid(memory), me, goal, MAX_EXPLORED_NODES)?;
+///
+/// The planner only walks mapped ground, so when the goal lies beyond it the
+/// route stops at the mapped cell nearest the goal -- the frontier the pet
+/// creeps toward, one observation radius at a time. `None` when there is no
+/// path, the pet is already at the goal, or nothing mapped is closer to it.
+pub(super) fn plan(memory: &Memory, me: Cell, goal: Cell) -> Option<VecDeque<Vec3>> {
+    let grid = MemoryGrid(memory);
+    let path = find_path(&grid, me, goal, MAX_EXPLORED_NODES).or_else(|| {
+        let frontier = frontier(&grid, memory, goal)?;
+        find_path(&grid, me, frontier, MAX_EXPLORED_NODES)
+    })?;
     (path.len() >= 2).then(|| waypoints(&path))
+}
+
+/// The mapped, standable cell nearest `goal`: where the pet walks when the goal
+/// itself is outside everything it has seen.
+fn frontier(grid: &MemoryGrid<'_>, memory: &Memory, goal: Cell) -> Option<Cell> {
+    memory
+        .fresh_air()
+        .filter(|&c| can_stand(grid, c))
+        .min_by_key(|c| (c.x - goal.x).abs() + (c.y - goal.y).abs() + (c.z - goal.z).abs())
 }

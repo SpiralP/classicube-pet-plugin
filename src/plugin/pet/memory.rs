@@ -199,6 +199,17 @@ impl Memory {
             (age < WALL_TTL).then_some((c, 1.0 - age / WALL_TTL))
         })
     }
+
+    /// Freshly remembered air cells: the only ground the planner may walk on.
+    pub fn fresh_air(&self) -> impl Iterator<Item = Cell> + '_ {
+        self.cells.iter().filter_map(move |(&c, &(seen, at))| {
+            if seen != Seen::Air {
+                return None;
+            }
+            let age = self.now - at;
+            (age < WALL_TTL).then_some(c)
+        })
+    }
 }
 
 /// Whether `to` is in `from`'s line of sight: the cells between the two centers
@@ -251,18 +262,15 @@ fn in_line_of_sight(from: Cell, to: Cell, is_solid: impl Fn(i32, i32, i32) -> bo
     }
 }
 
-/// Planner view over the pet's [`Memory`]. Optimistic: unmapped and forgotten
-/// cells are assumed passable and assumed to have ground; only fresh walls
-/// block, and only fresh air is known to be a hole.
+/// Planner view over the pet's [`Memory`]. Strict: only cells the pet has seen
+/// as air are walkable, so a plan never leaves mapped ground -- when the goal
+/// lies beyond it, the follow loop creeps to the nearest mapped cell instead.
+/// Unmapped cells still count as floor, so unseen ground is not mistaken for a
+/// hole (and a forgotten wall is not walked back through).
 pub struct MemoryGrid<'a>(pub &'a Memory);
 
 impl Grid for MemoryGrid<'_> {
     fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
-        self.0.is_wall(Cell { x, y, z })
-    }
-
-    fn has_floor(&self, x: i32, y: i32, z: i32) -> bool {
-        let c = Cell { x, y, z };
-        self.0.is_wall(c) || !self.0.is_air(c)
+        !self.0.is_air(Cell { x, y, z })
     }
 }
