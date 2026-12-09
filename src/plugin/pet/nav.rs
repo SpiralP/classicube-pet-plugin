@@ -183,9 +183,11 @@ impl Nav {
         }
         // `next_replan` doubles as the retry throttle: a pet that cannot find
         // a path stands still and retries on the interval instead of running
-        // A* every frame.
+        // A* every frame. Only a goal we actually planned for can invalidate
+        // the path -- `follow_goal` is `None` after a failed search, and
+        // treating that as "the owner moved" would re-search every frame.
         let stale = memory.now() >= self.next_replan
-            || self.follow_goal != Some(owner)
+            || self.follow_goal.is_some_and(|planned| planned != owner)
             // The pet sees ahead: a newly perceived wall on the route is
             // discovery, not a collision, and invalidates the path.
             || self

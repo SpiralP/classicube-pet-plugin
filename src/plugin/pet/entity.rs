@@ -33,6 +33,10 @@ pub struct PetEntity {
     /// Follow loop + idle wander. Owned plain data, dropped with the pet on
     /// Free, so reload safety is free.
     pub nav: Nav,
+    /// Whether the pet is in the world at all. False until the player summons
+    /// it (`/client pet come` or `here`); a hidden pet neither renders,
+    /// navigates, nor remembers terrain.
+    pub spawned: bool,
 }
 
 impl PetEntity {
@@ -65,6 +69,7 @@ impl PetEntity {
             _vtable: vtable,
             memory: Memory::new(),
             nav: Nav::new(),
+            spawned: false,
         }
     }
 
@@ -145,6 +150,9 @@ impl PetEntity {
     /// world. Returns `true` when the pet is stuck and should be teleported to
     /// the owner. Must run on the render thread.
     pub fn update_and_render(&mut self, delta: f32, owner: Option<Cell>) -> bool {
+        if !self.spawned {
+            return false;
+        }
         self.observe(delta);
         let teleport = self.nav.update(self.entity.Position, owner, &self.memory);
         if !self.nav.walk_path.is_empty() {

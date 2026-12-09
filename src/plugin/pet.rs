@@ -104,6 +104,9 @@ impl Module for PetModule {
             // follow timers run on the memory clock that restarts with them.
             pet.nav.reset();
             pet.memory.clear();
+            // A new map starts without a pet; `/client pet come`/`here`
+            // brings it back.
+            pet.spawned = false;
         }
     }
 
@@ -226,7 +229,9 @@ pub fn bring_pet_to_player() -> bool {
     let position = local_player.get_position();
     let [pitch, yaw] = local_player.get_head();
     let rot = local_player.get_rot();
-    pet.borrow_mut().set_transform(position, pitch, yaw, rot);
+    let mut pet = pet.borrow_mut();
+    pet.spawned = true;
+    pet.set_transform(position, pitch, yaw, rot);
     true
 }
 
@@ -247,6 +252,12 @@ pub fn walk_pet_to_player() -> bool {
         return false;
     };
     let player_pos = local_player.get_position();
+
+    // A hidden pet has no meaningful position to walk from (it sits at the
+    // origin), so `come` spawns it directly at the owner.
+    if !pet.borrow().spawned {
+        return bring_pet_to_player();
+    }
 
     if !pathfind::world_is_loaded() {
         debug!("walk_pet_to_player: world not loaded, teleporting pet to player");

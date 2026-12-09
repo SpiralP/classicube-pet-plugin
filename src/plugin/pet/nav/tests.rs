@@ -159,12 +159,56 @@ fn stuck_pet_teleports_only_after_the_timeout() {
     assert!(nav.walk_path.is_empty(), "boxed in: no path");
 
     m.advance(FOLLOW_STUCK_TELEPORT - 0.1);
-    assert!(!nav.update(me, Some(owner), &m));
+    assert!(!nav.update(me, Some(owner), &m), "short of the timeout");
 
     m.advance(0.2);
+    assert!(
+        !nav.update(me, Some(owner), &m),
+        "the timeout is only checked on a retry"
+    );
+
+    m.advance(FOLLOW_REPLAN_INTERVAL);
     assert!(nav.update(me, Some(owner), &m), "gives up and teleports");
     // One teleport, not one per frame.
     assert!(!nav.update(me, Some(owner), &m));
+}
+
+#[test]
+fn a_failing_search_is_retried_on_the_interval_not_every_frame() {
+    let mut m = memory_with(&BOX);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+    let me = cell(0, 1, 0);
+    let owner = cell(5, 1, 0);
+
+    assert_eq!(nav.follow_action(me, owner, &m), FollowAction::Replan);
+    nav.replan(me, owner, &m);
+    assert!(nav.walk_path.is_empty(), "boxed in: no path");
+
+    // The failed search must not re-arm itself: a pet that cannot path has to
+    // stand still and retry on the interval, not run A* every frame.
+    for _ in 0..60 {
+        assert_eq!(nav.follow_action(me, owner, &m), FollowAction::Keep);
+    }
+
+    m.advance(FOLLOW_REPLAN_INTERVAL + 0.01);
+    assert_eq!(nav.follow_action(me, owner, &m), FollowAction::Replan);
+}
+
+#[test]
+fn owner_moves_replan_immediately_after_a_good_plan() {
+    let m = memory_with(&[]);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+    let me = cell(0, 1, 0);
+    nav.replan(me, cell(5, 1, 0), &m);
+    assert!(nav.is_walking());
+
+    assert_eq!(
+        nav.follow_action(me, cell(6, 1, 0), &m),
+        FollowAction::Replan,
+        "a planned path for another cell is stale even inside the interval"
+    );
 }
 
 #[test]
