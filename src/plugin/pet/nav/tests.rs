@@ -268,6 +268,65 @@ fn a_stuck_pet_sweeps_its_view_slowly_until_a_route_shows_up() {
     assert_eq!(nav.look_yaw(0.0, 0.1), None);
 }
 
+/// Memory seen from (1,1,0) with a 2-high wall across the whole view at
+/// `x == 2`: the owner beyond it can be neither reached nor seen, so every
+/// mapped cell hugs the wall on the pet's side.
+fn walled_off_memory() -> Memory {
+    let mut m = Memory::new();
+    observe_all(&mut m, cell(1, 1, 0), |x, y, _| {
+        y == 0 || (x == 2 && (y == 1 || y == 2))
+    });
+    m
+}
+
+#[test]
+fn a_pet_with_no_route_wanders_toward_the_owner_instead_of_spinning() {
+    let m = walled_off_memory();
+    let me = cell(1, 1, 0);
+    let owner = cell(4, 1, 0);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+    assert!(plan(&m, me, owner).is_none(), "walled off, as intended");
+
+    assert!(!nav.update(pos(me), Some(owner), &m));
+    assert!(nav.is_walking(), "should wander, not stand still");
+    assert_eq!(nav.look_yaw(0.0, 0.1), None, "not spinning");
+
+    let goal = Cell::from_pos(*nav.walk_path.back().unwrap());
+    assert_ne!(goal, me);
+    assert!(
+        cell_distance(goal, owner) <= cell_distance(me, owner) + WANDER_DRIFT,
+        "wandered away from the player: {goal:?}"
+    );
+    assert!(
+        nav.walk_path.iter().all(|&w| m.is_air(Cell::from_pos(w))),
+        "wandered over ground it has not mapped: {:?}",
+        path_cells(&nav)
+    );
+}
+
+#[test]
+fn a_wander_path_is_walked_before_another_one_is_picked() {
+    let mut m = walled_off_memory();
+    let me = cell(1, 1, 0);
+    let owner = cell(4, 1, 0);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+    nav.update(pos(me), Some(owner), &m);
+    let picked = nav.walk_path.clone();
+    assert!(!picked.is_empty());
+
+    // Past the retry interval, mid-wander: commit to the picked direction
+    // instead of re-rolling a new goal every tick.
+    m.advance(FOLLOW_REPLAN_INTERVAL + 0.1);
+    assert_eq!(nav.follow_action(me, owner, &m), FollowAction::Keep);
+    assert_eq!(nav.walk_path, picked);
+
+    // Path walked to its end: wander somewhere new on the next replan.
+    nav.walk_path.clear();
+    assert_eq!(nav.follow_action(me, owner, &m), FollowAction::Replan);
+}
+
 #[test]
 fn owner_moves_replan_immediately_after_a_good_plan() {
     let m = memory_with(&[]);

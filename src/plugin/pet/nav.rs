@@ -18,7 +18,9 @@ pub const FOLLOW_STOP_DISTANCE: f32 = 1.5;
 /// hysteresis so the pet does not jitter around the stop distance.
 pub const FOLLOW_RESUME_DISTANCE: f32 = 4.0;
 /// Seconds without a path before the pet gives up and teleports to the owner.
-pub const FOLLOW_STUCK_TELEPORT: f32 = 10.0;
+/// Long on purpose: while it has anywhere to wander the pet keeps searching,
+/// and warping away mid-search reads as a bug rather than a recovery.
+pub const FOLLOW_STUCK_TELEPORT: f32 = 30.0;
 /// Vertical cells the owner may be above the pet before teleports are refused.
 /// An owner noclipping high in the sky is out of reach, and the pet has no
 /// floor up there to snap to -- teleporting would leave it hovering.
@@ -28,6 +30,10 @@ pub const MAX_TELEPORT_ASCENT: i32 = 4;
 /// advances the view a fraction of the `FOV_DEGREES` cone and no ground is
 /// skipped between scans.
 pub const LOOK_AROUND_RATE: f32 = 90.0;
+/// How many cells farther from the owner than the pet itself a wander goal may
+/// be: slack to drift along a wall face or step back around a corner, never
+/// enough to wander away from the player.
+pub const WANDER_DRIFT: i32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FollowAction {
@@ -61,6 +67,9 @@ pub struct Nav {
     /// The last plan found no route: the pet is sweeping its view in place so
     /// perception maps the ground it has not looked at yet.
     looking_around: bool,
+    /// Advances every failed plan so the wander goal differs each time instead
+    /// of ping-ponging between the same two cells.
+    wander_tick: u32,
 }
 
 impl Nav {
@@ -73,6 +82,7 @@ impl Nav {
             next_replan: 0.0,
             no_path_since: None,
             looking_around: false,
+            wander_tick: 0,
         }
     }
 
@@ -172,11 +182,15 @@ impl Nav {
             return FollowAction::Idle;
         }
         // `next_replan` doubles as the retry throttle: a pet that cannot find
-        // a path stands still and retries on the interval instead of running
-        // A* every frame. Only a goal we actually planned for can invalidate
-        // the path -- `follow_goal` is `None` after a failed search, and
-        // treating that as "the owner moved" would re-search every frame.
-        let stale = memory.now() >= self.next_replan
+        // a path retries on the interval instead of running A* every frame.
+        // Only a goal we actually planned for can invalidate the path --
+        // `follow_goal` is `None` after a failed search, and treating that as
+        // "the owner moved" would re-search every frame. While wandering
+        // (`follow_goal` unset, path non-empty) the picked path is walked to
+        // its end first, so the pet commits to a direction instead of
+        // re-rolling a new goal every interval mid-step.
+        let stale = (memory.now() >= self.next_replan
+            && (self.follow_goal.is_some() || self.walk_path.is_empty()))
             || self.follow_goal.is_some_and(|planned| planned != owner)
             // The pet sees ahead: a newly perceived wall on the route is
             // discovery, not a collision, and invalidates the path.
@@ -205,20 +219,67 @@ impl Nav {
             return false;
         }
         // Do not teleport straight away: most routes are only missing because
-        // the ground on the other side has not been looked at, so stand still
-        // and turn the view -- the next scan maps a little more.
-        self.walk_path.clear();
-        self.looking_around = true;
+        // the ground on the other side has not been looked at yet. Keep moving
+        // instead -- wander to a random mapped cell on the owner's side, which
+        // sweeps the view over new ground on the way and reads as searching
+        // for a way rather than standing there spinning.
+        match self.wander(me, owner, memory) {
+            Some(path) => {
+                self.walk_path = path;
+                self.looking_around = false;
+            }
+            None => {
+                // Nothing mapped is walkable: sweep the view in place so the
+                // next scan maps a little more of the ground behind the pet.
+                self.walk_path.clear();
+                self.looking_around = true;
+            }
+        }
         let since = *self.no_path_since.get_or_insert(now);
         if now - since > FOLLOW_STUCK_TELEPORT {
             self.no_path_since = None;
             // Treated as arrived, so the next replan waits for the owner to
             // move away instead of teleporting every frame.
             self.follow_idle = true;
+            self.walk_path.clear();
+            self.looking_around = false;
             return true;
         }
         false
     }
+
+    /// A walk to a random mapped cell no farther from the owner than the pet is
+    /// plus `WANDER_DRIFT`: how a pet with no route keeps looking for one.
+    /// Walking replays the perception cone over new ground, and picking a
+    /// different cell each failure lets it try another vantage point instead of
+    /// sweeping the same view forever.
+    fn wander(&mut self, me: Cell, owner: Cell, memory: &Memory) -> Option<VecDeque<Vec3>> {
+        let grid = MemoryGrid(memory);
+        let mine = cell_distance(me, owner);
+        let candidates: Vec<Cell> = memory
+            .fresh_air()
+            .filter(|&c| c != me && can_stand(&grid, c))
+            .filter(|&c| cell_distance(c, owner) <= mine + WANDER_DRIFT)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        // Cheap LCG on the attempt counter: consecutive picks differ, and the
+        // sequence needs no more randomness than that (map order varies too).
+        self.wander_tick = self
+            .wander_tick
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        let pick = candidates[self.wander_tick as usize % candidates.len()];
+        // The unreachable-candidate case is `plan`'s frontier fallback: creep
+        // to the nearest mapped cell that is reachable and closer to `pick`.
+        plan(memory, me, pick)
+    }
+}
+
+/// Manhattan distance between two cells.
+fn cell_distance(a: Cell, b: Cell) -> i32 {
+    (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()
 }
 
 /// A* over the pet's memory from `me` to `goal`, as world-space waypoints.
@@ -248,5 +309,5 @@ fn frontier(grid: &MemoryGrid<'_>, memory: &Memory, goal: Cell) -> Option<Cell> 
     memory
         .fresh_air()
         .filter(|&c| can_stand(grid, c))
-        .min_by_key(|c| (c.x - goal.x).abs() + (c.y - goal.y).abs() + (c.z - goal.z).abs())
+        .min_by_key(|&c| cell_distance(c, goal))
 }
