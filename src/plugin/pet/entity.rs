@@ -4,11 +4,12 @@ mod tests;
 use std::{collections::VecDeque, mem, os::raw::c_int};
 
 use classicube_sys::{
-    Entity, Entity_Init, Entity_SetModel, EntityVTABLE, Lighting, LocationUpdate, Model_Render,
-    OwnedString, PACKEDCOL_WHITE, PackedCol, Vec3, cc_bool,
+    Entity, Entity_Init, Entity_SetModel, EntityVTABLE, Game, Lighting, LocationUpdate,
+    Model_Render, OwnedString, PACKEDCOL_WHITE, PackedCol, Vec3, cc_bool,
 };
 
 use super::{
+    anim::WalkAnim,
     memory::Memory,
     nav::Nav,
     pathfind::{Cell, Grid as _, aim_at},
@@ -54,6 +55,8 @@ pub struct PetEntity {
     /// Fall velocity in blocks/sec (negative = down), 0 while grounded. Owned
     /// plain data, dropped with the pet on Free.
     pub fall_vy: f32,
+    /// Walk-cycle state driving the model's leg/arm/wing animation.
+    walk_anim: WalkAnim,
     /// Whether the pet is in the world at all. False until the player summons
     /// it (`/client pet come` or `here`); a hidden pet neither renders,
     /// navigates, nor remembers terrain.
@@ -91,6 +94,7 @@ impl PetEntity {
             memory: Memory::new(),
             nav: Nav::new(),
             fall_vy: 0.0,
+            walk_anim: WalkAnim::default(),
             spawned: false,
         }
     }
@@ -250,13 +254,36 @@ impl PetEntity {
             // recover like a stuck follow does.
             teleport |= fall.y < 0.0;
         }
+        let moved = (pos.x - self.entity.Position.x).hypot(pos.z - self.entity.Position.z);
         self.entity.Position = pos;
+        self.animate(moved, delta);
 
         let e = self.entity.as_mut();
         // SAFETY: entity.Model is set at construction by Entity_SetModel and is
         // never null; entity is a valid Entity.
         unsafe { Model_Render(e.Model, e) };
         teleport
+    }
+
+    /// Advance the walk cycle by this frame's horizontal movement and write the
+    /// joint angles into `Entity.Anim`, which ClassiCube's models read while
+    /// drawing (chicken legs/wings, humanoid limbs, custom-model animations).
+    /// The engine does this only for entities it ticks; the pet is not in
+    /// `Entities.List`, so it does it itself.
+    fn animate(&mut self, moved: f32, delta: f32) {
+        self.walk_anim.advance(moved, delta);
+        // SAFETY: Game is a valid ClassiCube global, read on the render thread.
+        let j = self.walk_anim.joints(unsafe { Game.Time as f32 });
+        let anim = &mut self.entity.Anim;
+        anim.WalkTime = j.walk_time;
+        anim.Swing = j.swing;
+        anim.LeftLegX = j.left_leg_x;
+        anim.RightLegX = j.right_leg_x;
+        anim.LeftArmX = j.left_arm_x;
+        anim.RightArmX = j.right_arm_x;
+        anim.LeftArmZ = j.left_arm_z;
+        anim.RightArmZ = j.right_arm_z;
+        anim.BobbingModel = j.bobbing;
     }
 
     /// `Entity_GetEyePosition`, mirrored: where the pet sees from. The idle

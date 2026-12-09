@@ -1,3 +1,4 @@
+mod anim;
 mod entity;
 mod memory;
 mod nav;
