@@ -156,3 +156,36 @@ fn freshness_color_goes_green_to_orange() {
     assert!(PackedCol_G(fresh) > PackedCol_G(old), "fresh is greener");
     assert!(PackedCol_R(old) > PackedCol_R(fresh), "expiring is redder");
 }
+
+#[test]
+fn the_path_is_drawn_before_the_walls() {
+    let m = memory_with_solid(&[(0, 1, 0)]);
+    let path = VecDeque::from([v(2.5, 1.0, 0.5), v(3.5, 1.0, 0.5)]);
+
+    let boxes = boxes(&m, v(0.5, 1.0, 0.5), &path);
+    assert_eq!(
+        boxes[0],
+        (cell(2, 1, 0), cell(3, 2, 1), PATH_COLOR),
+        "path waypoints come first, one box per cell"
+    );
+    assert_eq!(boxes[1], (cell(3, 1, 0), cell(4, 2, 1), PATH_COLOR));
+    assert_eq!(
+        boxes[2],
+        (cell(0, 1, 0), cell(1, 2, 1), box_color(STEPS - 1)),
+        "walls follow the path"
+    );
+    assert_eq!(boxes.len(), 3);
+}
+
+#[test]
+fn a_full_path_leaves_no_room_for_walls() {
+    let m = memory_with_solid(&[(0, 1, 0)]);
+    let path: VecDeque<Vec3> = std::iter::repeat(v(0.5, 1.0, 0.5)).take(ID_COUNT).collect();
+
+    let boxes = boxes(&m, v(0.5, 1.0, 0.5), &path);
+    assert_eq!(boxes.len(), ID_COUNT);
+    assert!(
+        boxes.iter().all(|b| b.2 == PATH_COLOR),
+        "the path must survive the id cap"
+    );
+}

@@ -1,6 +1,7 @@
 //! Debug visualization of the pet's remembered map: one translucent box per
 //! run of fresh remembered wall cells, tinted by how much of the TTL is left
-//! (green = just seen, orange = about to be forgotten).
+//! (green = just seen, orange = about to be forgotten), plus a cyan box on
+//! every cell of the path the pet is currently walking.
 //!
 //! The boxes are queued into ClassiCube's selection-box list (`Selections_Add`)
 //! from the pet's render hook, and the engine draws that list inside the 3D
@@ -18,7 +19,10 @@
 #[cfg(test)]
 mod tests;
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+};
 
 use classicube_sys::{IVec3, PackedCol, PackedCol_Make, Selections_Add, Selections_Remove, Vec3};
 
@@ -31,6 +35,8 @@ const VIEW_RADIUS: f32 = 24.0;
 /// while the overlay is on; merging keeps us from needing the space anyway.
 const ID_COUNT: usize = 256;
 const ALPHA: u8 = 100;
+/// Path cells are tinted cyan, opaque enough to stand out over the walls.
+const PATH_COLOR: PackedCol = PackedCol_Make(0, 200, 255, 180);
 /// Freshness steps: cells in the same step merge into one slab and share a
 /// tint. Eight steps keep the green -> orange gradient readable while still
 /// letting a whole wall collapse into a single box.
@@ -89,14 +95,15 @@ fn clear(o: &mut Overlay) {
 }
 
 /// Reconcile the engine's selection list with the fresh remembered walls
-/// around `center` (the pet's position). Called from the 3D pass (the pet's
-/// render hook), so `Selections_Render` later in the same frame draws them.
-pub fn update(memory: &Memory, center: Vec3) {
+/// around `center` (the pet's position) and the current walk `path`. Called
+/// from the 3D pass (the pet's render hook), so `Selections_Render` later in
+/// the same frame draws them.
+pub fn update(memory: &Memory, center: Vec3, path: &VecDeque<Vec3>) {
     OVERLAY.with_borrow_mut(|o| {
         let mut used = 0;
         if o.enabled {
-            for slab in visible_slabs(memory, center) {
-                add_box(used, slab);
+            for (min, max, color) in boxes(memory, center, path) {
+                add_box(used, min, max, color);
                 used += 1;
             }
         }
@@ -108,6 +115,34 @@ pub fn update(memory: &Memory, center: Vec3) {
         }
         o.used = used;
     });
+}
+
+/// The boxes to queue this frame, as `(min, max, color)`: one per path
+/// waypoint cell first -- the path is what the pet is doing right now and must
+/// survive the id cap -- then the remembered walls. Pure: no FFI, safe in
+/// tests.
+fn boxes(memory: &Memory, center: Vec3, path: &VecDeque<Vec3>) -> Vec<(Cell, Cell, PackedCol)> {
+    let mut boxes: Vec<_> = path
+        .iter()
+        .take(ID_COUNT)
+        .map(|&w| {
+            let min = Cell::from_pos(w);
+            let max = Cell {
+                x: min.x + 1,
+                y: min.y + 1,
+                z: min.z + 1,
+            };
+            (min, max, PATH_COLOR)
+        })
+        .collect();
+    let room = ID_COUNT - boxes.len();
+    boxes.extend(
+        visible_slabs(memory, center)
+            .into_iter()
+            .take(room)
+            .map(|s| (s.min, s.max, box_color(s.step))),
+    );
+    boxes
 }
 
 /// Fresh remembered walls within `VIEW_RADIUS` of `center`, merged into slabs,
@@ -248,17 +283,17 @@ fn box_id(i: usize) -> u8 {
     id
 }
 
-fn add_box(i: usize, slab: Slab) {
+fn add_box(i: usize, min: Cell, max: Cell, color: PackedCol) {
     let p1 = IVec3 {
-        x: slab.min.x,
-        y: slab.min.y,
-        z: slab.min.z,
+        x: min.x,
+        y: min.y,
+        z: min.z,
     };
     let p2 = IVec3 {
-        x: slab.max.x,
-        y: slab.max.y,
-        z: slab.max.z,
+        x: max.x,
+        y: max.y,
+        z: max.z,
     };
     // SAFETY: ids below ID_COUNT; p1/p2 outlive the call.
-    unsafe { Selections_Add(box_id(i), &p1, &p2, box_color(slab.step)) };
+    unsafe { Selections_Add(box_id(i), &p1, &p2, color) };
 }

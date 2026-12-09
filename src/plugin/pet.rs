@@ -73,7 +73,7 @@ impl PetModule {
                     // selection boxes; they render after the map, under the
                     // held item and the HUD.
                     let pet = pet.borrow();
-                    memory::overlay::update(&pet.memory, pet.position());
+                    memory::overlay::update(&pet.memory, pet.position(), &pet.nav.walk_path);
                 }
             })),
             ..Default::default()
