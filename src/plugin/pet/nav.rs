@@ -19,6 +19,10 @@ pub const FOLLOW_STOP_DISTANCE: f32 = 2.0;
 pub const FOLLOW_RESUME_DISTANCE: f32 = 6.0;
 /// Seconds without a path before the pet gives up and teleports to the owner.
 pub const FOLLOW_STUCK_TELEPORT: f32 = 10.0;
+/// Vertical cells the owner may be above the pet before teleports are refused.
+/// An owner noclipping high in the sky is out of reach, and the pet has no
+/// floor up there to snap to -- teleporting would leave it hovering.
+pub const MAX_TELEPORT_ASCENT: i32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FollowAction {
@@ -91,7 +95,8 @@ impl Nav {
 
     /// One frame of navigation. `owner` is the owner's feet cell (`None` when
     /// there is no world or no local player). Returns `true` when the pet is
-    /// stuck and wants to be teleported to the owner.
+    /// stuck and wants to be teleported to the owner -- never while the owner
+    /// is more than `MAX_TELEPORT_ASCENT` cells above the pet.
     pub fn update(&mut self, pos: Vec3, owner: Option<Cell>, memory: &Memory) -> bool {
         let me = Cell::from_pos(pos);
         let mut teleport = false;
@@ -107,6 +112,12 @@ impl Nav {
                     teleport = true;
                 }
                 FollowAction::Replan => teleport = self.replan(me, owner, memory),
+            }
+            // The pet cannot climb to an owner hovering far above it, and a
+            // teleport would strand it in mid-air: wait for the owner to come
+            // back down instead.
+            if owner.y - me.y > MAX_TELEPORT_ASCENT {
+                teleport = false;
             }
         }
         teleport

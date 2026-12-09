@@ -148,6 +148,40 @@ fn far_owner_teleports() {
 }
 
 #[test]
+fn no_teleport_to_an_owner_far_above() {
+    let m = memory_with(&[]);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+    let me = pos(cell(0, 1, 0));
+
+    let sky = cell(80, 1 + MAX_TELEPORT_ASCENT + 1, 0);
+    assert!(
+        !nav.update(me, Some(sky), &m),
+        "noclipping high in the sky: no teleport into mid-air"
+    );
+    assert!(
+        nav.update(me, Some(cell(80, 1, 0)), &m),
+        "teleports again once the owner is back down"
+    );
+}
+
+#[test]
+fn stuck_pet_does_not_teleport_to_an_owner_high_above() {
+    let mut m = memory_with(&BOX);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+    let me = pos(cell(0, 1, 0));
+    let sky = cell(5, 1 + MAX_TELEPORT_ASCENT + 1, 0);
+
+    assert!(!nav.update(me, Some(sky), &m));
+    m.advance(FOLLOW_STUCK_TELEPORT + 0.2);
+    assert!(
+        !nav.update(me, Some(sky), &m),
+        "the teleport valve must not fire while the owner is out of reach"
+    );
+}
+
+#[test]
 fn stuck_pet_teleports_only_after_the_timeout() {
     let mut m = memory_with(&BOX);
     let mut nav = Nav::new();
