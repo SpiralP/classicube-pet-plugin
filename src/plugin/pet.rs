@@ -1,4 +1,5 @@
 mod entity;
+mod memory;
 mod pathfind;
 mod skin;
 
@@ -86,7 +87,10 @@ impl Module for PetModule {
         // Discard any in-progress walk path; the old coordinates belong to the
         // previous map and would move the pet to the wrong place if kept.
         if let Some(pet) = PET.with_borrow(Weak::upgrade) {
-            pet.borrow_mut().stop_walk();
+            let mut pet = pet.borrow_mut();
+            pet.stop_walk();
+            // Cells seen on the previous map are meaningless here.
+            pet.memory.clear();
         }
     }
 
@@ -249,12 +253,19 @@ pub fn walk_pet_to_player() -> bool {
         return bring_pet_to_player();
     }
 
-    match pathfind::find_path(
-        &pathfind::WorldGrid,
-        pet_cell,
-        goal_cell,
-        pathfind::MAX_EXPLORED_NODES,
-    ) {
+    // Plan over the pet's own decaying memory, not the omniscient world grid:
+    // only walls it has personally seen block the route. Scoped so the borrow
+    // is released before `set_walk_path` below.
+    let found = {
+        let pet = pet.borrow();
+        pathfind::find_path(
+            &memory::MemoryGrid(&pet.memory),
+            pet_cell,
+            goal_cell,
+            pathfind::MAX_EXPLORED_NODES,
+        )
+    };
+    match found {
         Some(cells) if cells.len() >= 2 => {
             #[expect(
                 clippy::cast_precision_loss,

@@ -101,6 +101,16 @@ fn cant_stand_body_blocked() {
     assert!(!can_stand(&g, Cell { x: 5, y: 3, z: 5 }));
 }
 
+#[test]
+fn has_floor_defaults_to_solid() {
+    // `can_stand` reads `has_floor`; the trait default must stay is_solid so
+    // non-memory grids behave exactly as before.
+    let mut g = FakeGrid::new(4, 4, 4);
+    g.set_solid(1, 0, 1);
+    assert!(g.has_floor(1, 0, 1));
+    assert!(!g.has_floor(2, 0, 2));
+}
+
 // ---------------------------------------------------------------------------
 // find_path
 // ---------------------------------------------------------------------------

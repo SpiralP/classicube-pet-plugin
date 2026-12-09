@@ -32,6 +32,13 @@ pub struct Cell {
 pub trait Grid {
     fn is_solid(&self, x: i32, y: i32, z: i32) -> bool;
 
+    /// Whether the cell counts as a standable surface beneath a feet cell.
+    /// Default: the cell itself is solid. Memory-backed grids override this to
+    /// assume ground under cells the pet has not mapped.
+    fn has_floor(&self, x: i32, y: i32, z: i32) -> bool {
+        self.is_solid(x, y, z)
+    }
+
     /// World-Y of the top face of the (assumed solid) block in cell (x, y, z).
     /// Default = full cube (`y + 1.0`). `WorldGrid` overrides with `Blocks.MaxBB[block].y`
     /// so slabs (0.5), snow (0.25), etc. sit at their true surface.
@@ -98,7 +105,7 @@ fn is_passable<G: Grid>(g: &G, x: i32, y: i32, z: i32) -> bool {
 /// True when the pet can stand in cell `c`: solid ground at `c.y - 1`, and
 /// both the body cell (`c.y`) and headroom cell (`c.y + 1`) are passable.
 pub fn can_stand<G: Grid>(g: &G, c: Cell) -> bool {
-    g.is_solid(c.x, c.y - 1, c.z)
+    g.has_floor(c.x, c.y - 1, c.z)
         && is_passable(g, c.x, c.y, c.z)
         && is_passable(g, c.x, c.y + 1, c.z)
 }
@@ -147,8 +154,11 @@ pub fn cell_successors<G: Grid>(g: &G, c: Cell) -> Vec<(Cell, u32)> {
         let tx = c.x + dx;
         let tz = c.z + dz;
 
-        // Search from step-up (+1) down to max-fall; stop at first standable y.
-        for dy in (-MAX_FALL..=1).rev() {
+        // Flat first, then step up, then fall; stop at the first standable y.
+        // Flat must come before step-up: on a memory grid every unmapped cell
+        // counts as standable, so trying step-up first would plan a staircase
+        // into the sky instead of walking along the ground.
+        for dy in (0..=1).chain((-MAX_FALL..=-1).rev()) {
             // Stepping up: the source also needs headroom at y+2 so the pet's
             // head clears the ceiling while lifting.
             if dy == 1 && !is_passable(g, c.x, c.y + 2, c.z) {

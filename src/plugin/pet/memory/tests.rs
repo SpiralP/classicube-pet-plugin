@@ -1,0 +1,249 @@
+use std::{cell::RefCell, collections::HashSet};
+
+use super::*;
+use crate::plugin::pet::pathfind::{MAX_EXPLORED_NODES, find_path};
+
+fn cell(x: i32, y: i32, z: i32) -> Cell {
+    Cell { x, y, z }
+}
+
+/// Cells touched by one `observe_area` call.
+fn scan_len() -> usize {
+    ((2 * OBSERVE_RADIUS + 1).pow(2) * (OBSERVE_DOWN + OBSERVE_UP + 1)) as usize
+}
+
+/// A memory observed from one spot: solid floor at `y == 0` everywhere, plus
+/// the given solid cells.
+fn room_with_walls(walls: &[(i32, i32, i32)]) -> Memory {
+    let walls: HashSet<(i32, i32, i32)> = walls.iter().copied().collect();
+    let mut m = Memory::new();
+    m.observe_area(cell(2, 1, 2), move |x, y, z| {
+        y == 0 || walls.contains(&(x, y, z))
+    });
+    m
+}
+
+// ---------------------------------------------------------------------------
+// observation + decay
+// ---------------------------------------------------------------------------
+
+#[test]
+fn observe_solid_then_air_flips_state() {
+    let mut m = Memory::new();
+    let c = cell(0, 1, 0);
+    m.observe_area(c, |_, _, _| true);
+    assert!(m.is_wall(c));
+    assert!(!m.is_air(c));
+
+    m.advance(OBSERVE_INTERVAL);
+    m.observe_area(c, |_, _, _| false);
+    assert!(!m.is_wall(c));
+    assert!(m.is_air(c));
+}
+
+#[test]
+fn wall_expires_after_ttl() {
+    let mut m = Memory::new();
+    let c = cell(0, 1, 0);
+    m.observe_area(c, |_, _, _| true);
+    m.advance(WALL_TTL - 0.1);
+    assert!(m.is_wall(c));
+    m.advance(0.2);
+    assert!(!m.is_wall(c));
+    assert!(
+        !m.is_air(c),
+        "forgotten cells are unknown, not remembered air"
+    );
+}
+
+#[test]
+fn reobservation_refreshes_timestamp() {
+    let mut m = Memory::new();
+    let c = cell(0, 1, 0);
+    m.observe_area(c, |_, _, _| true);
+    m.advance(40.0);
+    m.observe_area(c, |_, _, _| true);
+    m.advance(WALL_TTL - 0.1); // 59.9 s since the refresh
+    assert!(m.is_wall(c));
+    m.advance(0.2);
+    assert!(!m.is_wall(c));
+}
+
+#[test]
+fn sweep_drops_only_stale_entries() {
+    let mut m = Memory::new();
+    let near = cell(0, 1, 0);
+    let far = cell(100, 1, 0);
+    m.observe_area(near, |_, _, _| true);
+    m.advance(50.0);
+    m.observe_area(far, |_, _, _| true); // disjoint cylinder
+    assert_eq!(m.cells.len(), 2 * scan_len());
+
+    m.advance(WALL_TTL - 50.0 + 0.1); // first scan is now stale
+    m.sweep();
+
+    assert_eq!(
+        m.cells.len(),
+        scan_len(),
+        "only the stale scan is reclaimed"
+    );
+    assert!(!m.cells.contains_key(&near));
+    assert!(m.is_wall(far));
+    assert!(!m.sweep_due());
+}
+
+#[test]
+fn observe_area_covers_exact_cylinder() {
+    let mut m = Memory::new();
+    m.advance(1.0);
+    let center = cell(10, 20, 30);
+    let seen = RefCell::new(Vec::new());
+    m.observe_area(center, |x, y, z| {
+        seen.borrow_mut().push((x, y, z));
+        false
+    });
+    let seen = seen.into_inner();
+
+    assert_eq!(seen.len(), scan_len());
+    for &(x, y, z) in &seen {
+        assert!((x - center.x).abs() <= OBSERVE_RADIUS, "x out of cylinder");
+        assert!((z - center.z).abs() <= OBSERVE_RADIUS, "z out of cylinder");
+        assert!(
+            (center.y - OBSERVE_DOWN..=center.y + OBSERVE_UP).contains(&y),
+            "y out of band"
+        );
+    }
+
+    assert!(!m.observe_due(), "scan schedule is pushed out");
+    m.advance(OBSERVE_INTERVAL);
+    assert!(m.observe_due());
+}
+
+#[test]
+fn clear_forgets_everything() {
+    let mut m = Memory::new();
+    let c = cell(0, 1, 0);
+    m.observe_area(c, |_, _, _| true);
+    m.clear();
+    assert!(!m.is_wall(c));
+    assert!(m.cells.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// MemoryGrid policy
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_grid_is_optimistic() {
+    let mut m = Memory::new();
+    let center = cell(0, 1, 0);
+    let wall = cell(2, 1, 0);
+    m.observe_area(center, |x, y, z| (x, y, z) == (wall.x, wall.y, wall.z));
+    let g = MemoryGrid(&m);
+
+    // Remembered wall: blocks the body, and is a valid floor.
+    assert!(g.is_solid(wall.x, wall.y, wall.z));
+    assert!(g.has_floor(wall.x, wall.y, wall.z));
+
+    // Seen air at feet level: passable, but not a floor (a remembered hole).
+    assert!(!g.is_solid(center.x, center.y, center.z));
+    assert!(!g.has_floor(center.x, center.y, center.z));
+
+    // Unmapped cell: passable and assumed to have ground.
+    assert!(!g.is_solid(500, 1, 500));
+    assert!(g.has_floor(500, 1, 500));
+}
+
+// ---------------------------------------------------------------------------
+// planner over MemoryGrid
+// ---------------------------------------------------------------------------
+
+#[test]
+fn planner_routes_around_remembered_wall() {
+    // 2-high wall so the pet cannot climb over it; it must go around.
+    let m = room_with_walls(&[
+        (2, 1, 1),
+        (2, 2, 1),
+        (2, 1, 2),
+        (2, 2, 2),
+        (2, 1, 3),
+        (2, 2, 3),
+    ]);
+    let path = find_path(
+        &MemoryGrid(&m),
+        cell(0, 1, 2),
+        cell(4, 1, 2),
+        MAX_EXPLORED_NODES,
+    )
+    .expect("expected a path around the remembered wall");
+
+    assert!(
+        !path.iter().any(|c| c.x == 2 && (1..=3).contains(&c.z)),
+        "path must not cross the remembered wall: {path:?}"
+    );
+}
+
+#[test]
+fn forgotten_wall_opens_the_direct_route() {
+    let mut m = room_with_walls(&[
+        (2, 1, 1),
+        (2, 2, 1),
+        (2, 1, 2),
+        (2, 2, 2),
+        (2, 1, 3),
+        (2, 2, 3),
+    ]);
+    m.advance(WALL_TTL + 0.1);
+
+    let path = find_path(
+        &MemoryGrid(&m),
+        cell(0, 1, 2),
+        cell(4, 1, 2),
+        MAX_EXPLORED_NODES,
+    )
+    .expect("expected a path");
+
+    // 4 moves for a Manhattan distance of 4 == a straight line along z = 2.
+    assert_eq!(path.len(), 5, "expected the direct route: {path:?}");
+    assert!(path.iter().all(|c| c.z == 2 && c.y == 1), "{path:?}");
+}
+
+#[test]
+fn planner_crosses_unmapped_ground() {
+    let m = Memory::new();
+    assert!(
+        find_path(
+            &MemoryGrid(&m),
+            cell(0, 1, 0),
+            cell(4, 1, 4),
+            MAX_EXPLORED_NODES
+        )
+        .is_some(),
+        "unmapped ground is assumed standable"
+    );
+}
+
+#[test]
+fn remembered_pit_is_not_a_floor() {
+    // Hole at (5, 5): the whole observed band there is air, so the pet knows
+    // it cannot stand above it and cannot climb out if it went in.
+    let mut m = Memory::new();
+    m.observe_area(
+        cell(5, 1, 5),
+        |x, y, z| {
+            if (x, z) == (5, 5) { false } else { y == 0 }
+        },
+    );
+    let g = MemoryGrid(&m);
+    assert!(
+        !g.has_floor(5, 0, 5),
+        "seen air under the rim is not a floor"
+    );
+
+    let path = find_path(&g, cell(0, 1, 5), cell(10, 1, 5), MAX_EXPLORED_NODES)
+        .expect("expected a path around the pit");
+    assert!(
+        !path.iter().any(|c| (c.x, c.z) == (5, 5)),
+        "path must not enter the pit: {path:?}"
+    );
+}

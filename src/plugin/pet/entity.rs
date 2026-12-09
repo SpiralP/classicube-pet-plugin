@@ -8,7 +8,7 @@ use classicube_sys::{
     OwnedString, PACKEDCOL_WHITE, PackedCol, Vec3, cc_bool,
 };
 
-use super::pathfind::Grid as _;
+use super::{memory::Memory, pathfind::Grid as _};
 
 pub(super) const PET_MODEL: &str = "chicken";
 pub(super) const PET_MODEL_SCALE: f32 = 0.5;
@@ -27,6 +27,8 @@ pub struct PetEntity {
     /// Remaining world-space waypoint centers. Empty == idle. Owned plain data;
     /// dropped automatically with the pet on Free, so reload safety is free.
     walk_path: VecDeque<Vec3>,
+    /// The pet's own decaying map of seen cells, used by planning.
+    pub memory: Memory,
 }
 
 impl PetEntity {
@@ -58,6 +60,7 @@ impl PetEntity {
             entity,
             _vtable: vtable,
             walk_path: VecDeque::new(),
+            memory: Memory::new(),
         }
     }
 
@@ -150,6 +153,7 @@ impl PetEntity {
     /// and draw the pet. `delta` is the frame delta in seconds from ClassiCube's
     /// `RenderModel` callback. Must run on the render thread.
     pub fn update_and_render(&mut self, delta: f32) {
+        self.observe(delta);
         if !self.walk_path.is_empty() {
             let pos = self.entity.Position;
             let pitch = self.entity.Pitch;
@@ -185,6 +189,31 @@ impl PetEntity {
         // SAFETY: entity.Model is set at construction by Entity_SetModel and is
         // never null; entity is a valid Entity.
         unsafe { Model_Render(e.Model, e) };
+    }
+
+    /// Tick the memory clock and, when due, rescan the local area of the real
+    /// world. FFI-touching (`WorldGrid`), so only reachable from the render
+    /// hook -- never from tests.
+    fn observe(&mut self, delta: f32) {
+        self.memory.advance(delta);
+        if self.memory.sweep_due() {
+            self.memory.sweep();
+        }
+        if !self.memory.observe_due() || !super::pathfind::world_is_loaded() {
+            return;
+        }
+        let pos = self.entity.Position;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "ClassiCube world coordinates fit in i32"
+        )]
+        let feet = super::pathfind::Cell {
+            x: pos.x.floor() as i32,
+            y: pos.y.floor() as i32,
+            z: pos.z.floor() as i32,
+        };
+        self.memory
+            .observe_area(feet, |x, y, z| super::pathfind::WorldGrid.is_solid(x, y, z));
     }
 }
 
