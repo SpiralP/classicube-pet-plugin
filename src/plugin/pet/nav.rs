@@ -15,47 +15,10 @@ pub const FOLLOW_REPLAN_INTERVAL: f32 = 0.5;
 /// Horizontal cell distance at which the pet stops closing in on the owner.
 pub const FOLLOW_STOP_DISTANCE: f32 = 2.0;
 /// Once stopped, the pet stays put until the owner is farther than this --
-/// hysteresis so idle wandering is not cancelled every frame.
+/// hysteresis so the pet does not jitter around the stop distance.
 pub const FOLLOW_RESUME_DISTANCE: f32 = 6.0;
 /// Seconds without a path before the pet gives up and teleports to the owner.
 pub const FOLLOW_STUCK_TELEPORT: f32 = 10.0;
-/// Seconds between wander attempts.
-pub const WANDER_INTERVAL: f32 = 4.0;
-/// Sampled XZ radius of the wander disc.
-pub const WANDER_RADIUS: i32 = 12;
-/// Random wander goals tried per attempt.
-pub const WANDER_TRIES: usize = 8;
-
-/// xorshift64* -- deterministic, tiny, no dependency. Only used to pick wander
-/// targets, so statistical quality does not matter.
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        // xorshift must never be seeded with zero.
-        Self(seed | 1)
-    }
-
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    /// Integer in `lo..=hi`.
-    fn range(&mut self, lo: i32, hi: i32) -> i32 {
-        let span = u64::from((hi - lo + 1).unsigned_abs());
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "remainder is below the span, which fits in i32"
-        )]
-        let offset = (self.next() % span) as i32;
-        lo + offset
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FollowAction {
@@ -69,9 +32,9 @@ enum FollowAction {
     Teleport,
 }
 
-/// Pet navigation state: the follow loop and idle wander, both planning over
-/// the pet's own decaying memory. FFI-free -- the caller supplies the owner
-/// position, ticks the memory clock, and acts on the returned teleport request.
+/// Pet navigation state: the follow loop, planning over the pet's own decaying
+/// memory. FFI-free -- the caller supplies the owner position, ticks the memory
+/// clock, and acts on the returned teleport request.
 pub struct Nav {
     /// Remaining world-space waypoint centers. Empty == not walking.
     pub walk_path: VecDeque<Vec3>,
@@ -79,16 +42,13 @@ pub struct Nav {
     follow: bool,
     /// The follow driver has decided the pet need not move right now.
     follow_idle: bool,
-    /// Owner cell the current path was planned for; `None` when the path is a
-    /// wander path (or there is none).
+    /// Owner cell the current path was planned for; `None` when there is no
+    /// path (or the last search failed).
     follow_goal: Option<Cell>,
     /// Memory-clock time the next follow replan is due.
     next_replan: f32,
     /// Memory-clock time planning last started failing; the teleport valve.
     no_path_since: Option<f32>,
-    /// Memory-clock time the next wander attempt is due.
-    next_wander: f32,
-    rng: Rng,
 }
 
 impl Nav {
@@ -100,8 +60,6 @@ impl Nav {
             follow_goal: None,
             next_replan: 0.0,
             no_path_since: None,
-            next_wander: 0.0,
-            rng: Rng::new(0x5EED_1234_ABCD_0001),
         }
     }
 
@@ -140,13 +98,9 @@ impl Nav {
         if let Some(owner) = owner {
             match self.follow_action(me, owner, memory) {
                 FollowAction::Keep => {}
-                // Only cancel a follow path: a wander path keeps running while
-                // the owner is nearby.
-                FollowAction::Idle => {
-                    if self.follow_goal.take().is_some() {
-                        self.walk_path.clear();
-                    }
-                }
+                // Close enough: stop dead and stay put until the owner leaves
+                // the resume radius.
+                FollowAction::Idle => self.stop_walk(),
                 FollowAction::Teleport => {
                     self.stop_walk();
                     self.no_path_since = None;
@@ -155,7 +109,6 @@ impl Nav {
                 FollowAction::Replan => teleport = self.replan(me, owner, memory),
             }
         }
-        self.wander(me, memory);
         teleport
     }
 
@@ -226,24 +179,6 @@ impl Nav {
         }
         false
     }
-
-    /// Roomba mode: while follow has nothing to do, stroll to a random nearby
-    /// reachable cell so the scans keep discovering walls.
-    fn wander(&mut self, me: Cell, memory: &Memory) {
-        if !self.follow || !self.follow_idle || self.is_walking() {
-            return;
-        }
-        let now = memory.now();
-        if now < self.next_wander {
-            return;
-        }
-        // Advance even when the pick fails, so a boxed-in pet retries every
-        // WANDER_INTERVAL instead of pathing every frame.
-        self.next_wander = now + WANDER_INTERVAL;
-        if let Some(path) = pick_wander_path(memory, &mut self.rng, me) {
-            self.walk_path = path;
-        }
-    }
 }
 
 /// A* over the pet's memory from `me` to `goal`, as world-space waypoints.
@@ -251,25 +186,4 @@ impl Nav {
 fn plan(memory: &Memory, me: Cell, goal: Cell) -> Option<VecDeque<Vec3>> {
     let path = find_path(&MemoryGrid(memory), me, goal, MAX_EXPLORED_NODES)?;
     (path.len() >= 2).then(|| waypoints(&path))
-}
-
-/// Waypoints to a random reachable cell near `me`. Disc-shaped (not a square)
-/// so diagonals do not dominate, and never the pet's own cell.
-fn pick_wander_path(memory: &Memory, rng: &mut Rng, me: Cell) -> Option<VecDeque<Vec3>> {
-    for _ in 0..WANDER_TRIES {
-        let dx = rng.range(-WANDER_RADIUS, WANDER_RADIUS);
-        let dz = rng.range(-WANDER_RADIUS, WANDER_RADIUS);
-        if (dx == 0 && dz == 0) || dx * dx + dz * dz > WANDER_RADIUS * WANDER_RADIUS {
-            continue;
-        }
-        let goal = Cell {
-            x: me.x + dx,
-            y: me.y,
-            z: me.z + dz,
-        };
-        if let Some(path) = plan(memory, me, goal) {
-            return Some(path);
-        }
-    }
-    None
 }

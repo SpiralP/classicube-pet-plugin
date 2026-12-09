@@ -282,76 +282,40 @@ fn forgotten_wall_restores_the_direct_route() {
 }
 
 // ---------------------------------------------------------------------------
-// idle wander
+// parking
 // ---------------------------------------------------------------------------
 
 #[test]
-fn wander_target_is_inside_the_disc_and_not_the_pet_cell() {
-    let m = Memory::new();
-    let me = cell(0, 1, 0);
-    for seed in 1..=20 {
-        let mut rng = Rng::new(seed);
-        let path = pick_wander_path(&m, &mut rng, me).expect("open ground: every target reachable");
-        let goal = Cell::from_pos(*path.back().unwrap());
-        assert_ne!(goal, me);
-        assert_eq!(goal.y, me.y, "wander stays on the pet's level");
-        let (dx, dz) = (goal.x - me.x, goal.z - me.z);
-        assert!(
-            dx * dx + dz * dz <= WANDER_RADIUS * WANDER_RADIUS,
-            "{goal:?} is outside the wander disc"
-        );
+fn pet_parks_next_to_the_owner_and_stays_put() {
+    let mut m = memory_with(&[]);
+    let mut nav = Nav::new();
+    let me = pos(cell(0, 1, 0));
+    nav.set_follow(true);
+
+    // Arrived (within the stop distance), owner stays close.
+    nav.update(me, Some(cell(1, 1, 1)), &m);
+    assert!(!nav.is_walking());
+
+    // No wandering off, no matter how long the owner loiters.
+    for _ in 0..600 {
+        m.advance(0.1);
+        nav.update(me, Some(cell(1, 1, 1)), &m);
+        assert!(!nav.is_walking(), "pet left the owner's side");
     }
 }
 
 #[test]
-fn wander_gives_up_when_boxed_in() {
-    let m = memory_with(&BOX);
-    let mut rng = Rng::new(7);
-    assert!(pick_wander_path(&m, &mut rng, cell(0, 1, 0)).is_none());
-}
-
-#[test]
-fn wander_starts_only_once_follow_is_idle() {
-    let m = memory_with(&[]);
+fn pet_walks_again_once_the_owner_is_far_enough() {
+    let mut m = memory_with(&[]);
     let mut nav = Nav::new();
     let me = pos(cell(0, 1, 0));
-
-    // Follow off: parked, no wander.
-    nav.update(me, Some(cell(0, 1, 0)), &m);
-    assert!(nav.walk_path.is_empty());
-
-    // Follow on with the owner right here: idle, so it goes exploring.
-    nav.set_follow(true);
-    nav.update(me, Some(cell(0, 1, 0)), &m);
-    assert!(nav.is_walking() && nav.follow_goal.is_none());
-}
-
-#[test]
-fn boxed_pet_advances_the_wander_timer_without_moving() {
-    let m = memory_with(&BOX);
-    let mut nav = Nav::new();
     nav.set_follow(true);
 
-    nav.update(pos(cell(0, 1, 0)), Some(cell(0, 1, 0)), &m);
-    assert!(nav.walk_path.is_empty());
-    assert_eq!(
-        nav.next_wander, WANDER_INTERVAL,
-        "retries on the interval, not every frame"
-    );
-}
-
-#[test]
-fn leaving_the_owner_preempts_the_wander() {
-    let m = memory_with(&[]);
-    let mut nav = Nav::new();
-    let me = pos(cell(0, 1, 0));
-
-    nav.set_follow(true);
     nav.update(me, Some(cell(0, 1, 0)), &m);
-    assert!(nav.is_walking() && nav.follow_goal.is_none(), "wandering");
+    assert!(!nav.is_walking());
 
     let owner = cell(0, 1, 8);
     nav.update(me, Some(owner), &m);
-    assert_eq!(nav.follow_goal, Some(owner), "follow takes over");
+    assert_eq!(nav.follow_goal, Some(owner), "follow resumes");
     assert_eq!(Cell::from_pos(*nav.walk_path.back().unwrap()), owner);
 }

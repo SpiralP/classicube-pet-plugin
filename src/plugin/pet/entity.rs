@@ -30,8 +30,8 @@ pub struct PetEntity {
     _vtable: Box<EntityVTABLE>,
     /// The pet's own decaying map of seen cells, used by planning.
     pub memory: Memory,
-    /// Follow loop + idle wander. Owned plain data, dropped with the pet on
-    /// Free, so reload safety is free.
+    /// Follow loop. Owned plain data, dropped with the pet on Free, so reload
+    /// safety is free.
     pub nav: Nav,
     /// Whether the pet is in the world at all. False until the player summons
     /// it (`/client pet come` or `here`); a hidden pet neither renders,
