@@ -389,6 +389,19 @@ fn cell_successors_step_up_blocked_by_source_ceiling() {
     );
 }
 
+#[test]
+fn cell_successors_never_fall_through_a_floor() {
+    let mut g = FakeGrid::new(10, 5, 10);
+    g.fill_floor(0); // solid floor, open space below it
+    let neighbors = cell_successors(&g, Cell { x: 5, y: 1, z: 5 });
+    // The column below the floor is open, so the only way down is through it.
+    assert!(
+        neighbors.iter().all(|(c, _)| c.y >= 1),
+        "planned a fall through the floor: {neighbors:?}"
+    );
+    assert_eq!(neighbors.len(), 4, "flat neighbors still reachable");
+}
+
 // ---------------------------------------------------------------------------
 // step_walk
 // ---------------------------------------------------------------------------

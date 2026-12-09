@@ -62,6 +62,12 @@ impl Memory {
         self.now += delta;
     }
 
+    /// Seconds since the memory was created or last cleared. Timers that must
+    /// survive across frames tick on this clock.
+    pub fn now(&self) -> f32 {
+        self.now
+    }
+
     pub fn observe_due(&self) -> bool {
         self.now >= self.next_observe
     }

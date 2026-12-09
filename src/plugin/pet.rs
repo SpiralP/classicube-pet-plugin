@@ -1,11 +1,11 @@
 mod entity;
 mod memory;
+mod nav;
 mod pathfind;
 mod skin;
 
 use std::{
     cell::RefCell,
-    collections::VecDeque,
     ffi::{CStr, c_char},
     rc::{Rc, Weak},
 };
@@ -15,7 +15,6 @@ use classicube_helpers::{
     events::gfx::{ContextLostEventHandler, ContextRecreatedEventHandler},
     local_player_vtable_hook::{LocalPlayerVTableHook, LocalPlayerVTableHooks},
 };
-use classicube_sys::Vec3;
 use pathfind::Cell;
 use tracing::debug;
 
@@ -62,8 +61,16 @@ impl PetModule {
                 // helper saved at push time; `local_player` is the live,
                 // non-null entity the engine passed into this dispatch.
                 unsafe { original(local_player, delta, t) };
+                // SAFETY: the hook only runs for the live local player entity.
+                let owner = pathfind::world_is_loaded()
+                    .then(|| Cell::from_pos(unsafe { (*local_player).Position }));
                 if let Some(pet) = weak.upgrade() {
-                    pet.borrow_mut().update_and_render(delta);
+                    let teleport = pet.borrow_mut().update_and_render(delta, owner);
+                    if teleport {
+                        // Pet is stuck: fall back to a teleport. Drops the pet
+                        // borrow first (bring_pet_to_player re-borrows PET).
+                        bring_pet_to_player();
+                    }
                     // Debug overlay: draw the pet's remembered cells in world
                     // space while the 3D matrices are loaded.
                     let pet = pet.borrow();
@@ -97,8 +104,9 @@ impl Module for PetModule {
         // previous map and would move the pet to the wrong place if kept.
         if let Some(pet) = PET.with_borrow(Weak::upgrade) {
             let mut pet = pet.borrow_mut();
-            pet.stop_walk();
-            // Cells seen on the previous map are meaningless here.
+            // Cells seen on the previous map are meaningless here, and the
+            // follow timers run on the memory clock that restarts with them.
+            pet.nav.reset();
             pet.memory.clear();
         }
     }
@@ -190,6 +198,16 @@ pub fn set_pet_model_no_skin(model_name: &str) -> bool {
     true
 }
 
+/// Turn follow mode on (`/client pet come`: walk to the owner, then keep up)
+/// or off (`/client pet stay`: park). Returns `false` if the pet is gone.
+pub fn set_pet_follow(follow: bool) -> bool {
+    let Some(pet) = PET.with_borrow(Weak::upgrade) else {
+        return false;
+    };
+    pet.borrow_mut().nav.set_follow(follow);
+    true
+}
+
 /// Toggle the debug overlay that draws the cells the pet remembers. Returns
 /// the new state (true = on).
 pub fn toggle_memory_overlay() -> bool {
@@ -239,25 +257,8 @@ pub fn walk_pet_to_player() -> bool {
     }
 
     let pet_pos = pet.borrow().position();
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "ClassiCube world coordinates fit in i32"
-    )]
-    let pet_cell = Cell {
-        x: pet_pos.x.floor() as i32,
-        y: pet_pos.y.floor() as i32,
-        z: pet_pos.z.floor() as i32,
-    };
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "ClassiCube world coordinates fit in i32"
-    )]
-    let goal_cell = Cell {
-        x: player_pos.x.floor() as i32,
-        y: player_pos.y.floor() as i32,
-        z: player_pos.z.floor() as i32,
-    };
+    let pet_cell = Cell::from_pos(pet_pos);
+    let goal_cell = Cell::from_pos(player_pos);
 
     let horiz_dist = (pet_cell.x - goal_cell.x).abs() + (pet_cell.z - goal_cell.z).abs();
     if horiz_dist > pathfind::MAX_PATH_DISTANCE {
@@ -283,19 +284,7 @@ pub fn walk_pet_to_player() -> bool {
     };
     match found {
         Some(cells) if cells.len() >= 2 => {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "world coordinates (< 65536) fit exactly in f32"
-            )]
-            let waypoints: VecDeque<Vec3> = cells
-                .iter()
-                .map(|c| Vec3 {
-                    x: c.x as f32 + 0.5,
-                    y: c.y as f32,
-                    z: c.z as f32 + 0.5,
-                })
-                .collect();
-            pet.borrow_mut().set_walk_path(waypoints);
+            pet.borrow_mut().set_walk_path(pathfind::waypoints(&cells));
             true
         }
         // Pet is already at the goal cell; nothing meaningful to walk.

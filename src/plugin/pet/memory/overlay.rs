@@ -12,10 +12,9 @@ mod tests;
 use std::{cell::RefCell, os::raw::c_int};
 
 use classicube_sys::{
-    Gfx, Gfx_DrawVb_IndexedTris, Gfx_LockDynamicVb, Gfx_SetAlphaBlending,
-    Gfx_SetAlphaTest, Gfx_SetVertexFormat, Gfx_UnlockDynamicVb, GfxResourceID,
-    OwnedGfxVertexBuffer, PackedCol, PackedCol_Make, Vec3, VertexColoured,
-    VertexFormat__VERTEX_FORMAT_COLOURED,
+    Gfx, Gfx_DrawVb_IndexedTris, Gfx_LockDynamicVb, Gfx_SetAlphaBlending, Gfx_SetAlphaTest,
+    Gfx_SetVertexFormat, Gfx_UnlockDynamicVb, GfxResourceID, OwnedGfxVertexBuffer, PackedCol,
+    PackedCol_Make, Vec3, VertexColoured, VertexFormat__VERTEX_FORMAT_COLOURED,
 };
 
 use super::{Cell, Memory};
@@ -103,8 +102,10 @@ struct Overlay {
 }
 
 thread_local! {
+    // On by default: the overlay is the only way to see what the pet actually
+    // remembers. `/client pet overlay` turns it off.
     static OVERLAY: RefCell<Overlay> = const {
-        RefCell::new(Overlay { enabled: false, vb: None, vertices: Vec::new() })
+        RefCell::new(Overlay { enabled: true, vb: None, vertices: Vec::new() })
     };
 }
 
@@ -124,12 +125,16 @@ pub fn release_buffer() {
     OVERLAY.with_borrow_mut(|o| o.vb = None);
 }
 
-/// Full teardown (plugin unload).
+/// Full teardown (plugin unload). The thread-local survives Init -> Free ->
+/// Init, so this restores the startup state (enabled) rather than turning it
+/// off.
 pub fn shutdown() {
     OVERLAY.with_borrow_mut(|o| {
-        o.enabled = false;
-        o.vb = None;
-        o.vertices.clear();
+        *o = Overlay {
+            enabled: true,
+            vb: None,
+            vertices: Vec::new(),
+        };
     });
 }
 

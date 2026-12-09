@@ -26,6 +26,38 @@ pub struct Cell {
     pub z: i32,
 }
 
+impl Cell {
+    /// The cell containing world position `p`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ClassiCube world coordinates fit in i32"
+    )]
+    pub fn from_pos(p: Vec3) -> Self {
+        Self {
+            x: p.x.floor() as i32,
+            y: p.y.floor() as i32,
+            z: p.z.floor() as i32,
+        }
+    }
+}
+
+/// World-space waypoint centers for a cell path: cell centers in XZ, feet at
+/// the cell's own floor level in Y.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "world coordinates (< 65536) fit exactly in f32"
+)]
+pub fn waypoints(cells: &[Cell]) -> VecDeque<Vec3> {
+    cells
+        .iter()
+        .map(|c| Vec3 {
+            x: c.x as f32 + 0.5,
+            y: c.y as f32,
+            z: c.z as f32 + 0.5,
+        })
+        .collect()
+}
+
 /// Abstraction over the world's block grid for use by pathfinding logic.
 /// `is_solid` must return `false` for out-of-bounds coordinates so callers
 /// need not bounds-check before every call.
@@ -162,6 +194,12 @@ pub fn cell_successors<G: Grid>(g: &G, c: Cell) -> Vec<(Cell, u32)> {
             // Stepping up: the source also needs headroom at y+2 so the pet's
             // head clears the ceiling while lifting.
             if dy == 1 && !is_passable(g, c.x, c.y + 2, c.z) {
+                continue;
+            }
+            // Falling: the body descends the target column, so every cell it
+            // sweeps through must be free. Without this the planner drops the
+            // pet through a solid floor into whatever cave is below it.
+            if dy < 0 && !(c.y + dy + 2..=c.y + 1).all(|y| is_passable(g, tx, y, tz)) {
                 continue;
             }
 

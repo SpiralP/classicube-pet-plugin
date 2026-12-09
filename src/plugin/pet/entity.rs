@@ -8,7 +8,11 @@ use classicube_sys::{
     OwnedString, PACKEDCOL_WHITE, PackedCol, Vec3, cc_bool,
 };
 
-use super::{memory::Memory, pathfind::Grid as _};
+use super::{
+    memory::Memory,
+    nav::Nav,
+    pathfind::{Cell, Grid as _},
+};
 
 pub(super) const PET_MODEL: &str = "chicken";
 pub(super) const PET_MODEL_SCALE: f32 = 0.5;
@@ -24,11 +28,11 @@ pub struct PetEntity {
     // VTABLE must be heap-allocated: the entity holds a raw pointer to it that
     // must remain valid for the lifetime of the PetEntity.
     _vtable: Box<EntityVTABLE>,
-    /// Remaining world-space waypoint centers. Empty == idle. Owned plain data;
-    /// dropped automatically with the pet on Free, so reload safety is free.
-    walk_path: VecDeque<Vec3>,
     /// The pet's own decaying map of seen cells, used by planning.
     pub memory: Memory,
+    /// Follow loop + idle wander. Owned plain data, dropped with the pet on
+    /// Free, so reload safety is free.
+    pub nav: Nav,
 }
 
 impl PetEntity {
@@ -59,8 +63,8 @@ impl PetEntity {
         Self {
             entity,
             _vtable: vtable,
-            walk_path: VecDeque::new(),
             memory: Memory::new(),
+            nav: Nav::new(),
         }
     }
 
@@ -132,35 +136,30 @@ impl PetEntity {
     /// Replace the current walk path with `waypoints`. Any in-progress walk is
     /// discarded; the pet immediately starts heading for the first new waypoint.
     pub fn set_walk_path(&mut self, waypoints: VecDeque<Vec3>) {
-        self.walk_path = waypoints;
-    }
-
-    #[expect(
-        dead_code,
-        reason = "available for future use; not yet called from pet.rs"
-    )]
-    pub fn is_walking(&self) -> bool {
-        !self.walk_path.is_empty()
-    }
-
-    /// Discard any in-progress walk. Called on map change to avoid the pet
-    /// walking toward stale coordinates from the previous map.
-    pub fn stop_walk(&mut self) {
-        self.walk_path.clear();
+        self.nav.walk_path = waypoints;
     }
 
     /// Called every frame from the render hook to advance the walk (if any)
     /// and draw the pet. `delta` is the frame delta in seconds from ClassiCube's
-    /// `RenderModel` callback. Must run on the render thread.
-    pub fn update_and_render(&mut self, delta: f32) {
+    /// `RenderModel` callback; `owner` is the local player's feet cell when in a
+    /// world. Returns `true` when the pet is stuck and should be teleported to
+    /// the owner. Must run on the render thread.
+    pub fn update_and_render(&mut self, delta: f32, owner: Option<Cell>) -> bool {
         self.observe(delta);
-        if !self.walk_path.is_empty() {
+        let teleport = self.nav.update(self.entity.Position, owner, &self.memory);
+        if !self.nav.walk_path.is_empty() {
             let pos = self.entity.Position;
             let pitch = self.entity.Pitch;
             let yaw = self.entity.Yaw;
             let body_yaw = self.entity.RotY;
-            let result =
-                super::pathfind::step_walk(pos, pitch, yaw, body_yaw, &mut self.walk_path, delta);
+            let result = super::pathfind::step_walk(
+                pos,
+                pitch,
+                yaw,
+                body_yaw,
+                &mut self.nav.walk_path,
+                delta,
+            );
             // step_walk advances XZ only; snap Y to the highest block surface
             // under the pet's *footprint* so it steps up before the model's
             // leading edge clips into a riser, and stays supported on a ledge
@@ -189,6 +188,7 @@ impl PetEntity {
         // SAFETY: entity.Model is set at construction by Entity_SetModel and is
         // never null; entity is a valid Entity.
         unsafe { Model_Render(e.Model, e) };
+        teleport
     }
 
     /// Tick the memory clock and, when due, rescan the local area of the real
@@ -202,16 +202,7 @@ impl PetEntity {
         if !self.memory.observe_due() || !super::pathfind::world_is_loaded() {
             return;
         }
-        let pos = self.entity.Position;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "ClassiCube world coordinates fit in i32"
-        )]
-        let feet = super::pathfind::Cell {
-            x: pos.x.floor() as i32,
-            y: pos.y.floor() as i32,
-            z: pos.z.floor() as i32,
-        };
+        let feet = Cell::from_pos(self.entity.Position);
         self.memory
             .observe_area(feet, |x, y, z| super::pathfind::WorldGrid.is_solid(x, y, z));
     }

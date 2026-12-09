@@ -135,8 +135,16 @@ unsafe extern "C" fn execute(args: *const cc_string, args_count: c_int) {
             }
         }
         Some("come") => {
-            if pet::walk_pet_to_player() {
+            // Opt-in follow: walk to the owner now, then keep up with them.
+            if pet::set_pet_follow(true) && pet::walk_pet_to_player() {
                 chat::print("&e[Pet] On my way!");
+            } else {
+                chat::print("&c[Pet] No pet to move (are you in a world?)");
+            }
+        }
+        Some("stay") => {
+            if pet::set_pet_follow(false) {
+                chat::print("&e[Pet] Staying here");
             } else {
                 chat::print("&c[Pet] No pet to move (are you in a world?)");
             }
@@ -222,9 +230,10 @@ unsafe extern "C" fn execute(args: *const cc_string, args_count: c_int) {
                  name = you)",
             );
             chat::print(
-                "&aUsage: &f/client pet come &e-- walk your pet to you (teleports if no path or \
-                 too far)",
+                "&aUsage: &f/client pet come &e-- walk your pet to you, then keep following you \
+                 (teleports to you if stuck or too far)",
             );
+            chat::print("&aUsage: &f/client pet stay &e-- stop following and park your pet");
             chat::print(
                 "&aUsage: &f/client pet overlay &e-- toggle the debug overlay of cells the pet \
                  remembers",
@@ -254,7 +263,9 @@ impl CommandModule {
                         "&aUsage: &f/client pet copy [name]",
                         "&eCopy an entity's model to your pet. No name copies your own model.",
                         "&aUsage: &f/client pet come",
-                        "&eWalk your pet to your position. Teleports if no path or too far away.",
+                        "&eMake your pet walk to you and then keep following you.",
+                        "&aUsage: &f/client pet stay",
+                        "&eStop following and park your pet where it is.",
                         "&aUsage: &f/client pet save <name>",
                         "&eSave the custom model currently on your pet.",
                         "&aUsage: &f/client pet saved",
