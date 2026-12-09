@@ -33,6 +33,9 @@ pub struct PetEntity {
     /// Follow loop. Owned plain data, dropped with the pet on Free, so reload
     /// safety is free.
     pub nav: Nav,
+    /// Fall velocity in blocks/sec (negative = down), 0 while grounded. Owned
+    /// plain data, dropped with the pet on Free.
+    pub fall_vy: f32,
     /// Whether the pet is in the world at all. False until the player summons
     /// it (`/client pet come` or `here`); a hidden pet neither renders,
     /// navigates, nor remembers terrain.
@@ -69,6 +72,7 @@ impl PetEntity {
             _vtable: vtable,
             memory: Memory::new(),
             nav: Nav::new(),
+            fall_vy: 0.0,
             spawned: false,
         }
     }
@@ -84,6 +88,9 @@ impl PetEntity {
         e.RotX = rot_x;
         e.RotY = rot_y;
         e.RotZ = rot_z;
+        // A teleported pet starts at rest; leftover fall speed would make it
+        // drop away from the new position immediately.
+        self.fall_vy = 0.0;
     }
 
     /// Swap the pet to a different model. Texture state (`TextureId`,
@@ -144,54 +151,63 @@ impl PetEntity {
         self.nav.walk_path = waypoints;
     }
 
-    /// Called every frame from the render hook to advance the walk (if any)
-    /// and draw the pet. `delta` is the frame delta in seconds from ClassiCube's
-    /// `RenderModel` callback; `owner` is the local player's feet cell when in a
-    /// world. Returns `true` when the pet is stuck and should be teleported to
-    /// the owner. Must run on the render thread.
+    /// Called every frame from the render hook to advance the walk (if any),
+    /// apply gravity, and draw the pet. `delta` is the frame delta in seconds
+    /// from ClassiCube's `RenderModel` callback; `owner` is the local player's
+    /// feet cell when in a world. Returns `true` when the pet should be
+    /// teleported to the owner (stuck, or fell out of the world). Must run on
+    /// the render thread.
     pub fn update_and_render(&mut self, delta: f32, owner: Option<Cell>) -> bool {
         if !self.spawned {
             return false;
         }
         self.observe(delta);
-        let teleport = self.nav.update(self.entity.Position, owner, &self.memory);
+        let mut teleport = self.nav.update(self.entity.Position, owner, &self.memory);
+
+        let mut pos = self.entity.Position;
         if !self.nav.walk_path.is_empty() {
-            let pos = self.entity.Position;
-            let pitch = self.entity.Pitch;
-            let yaw = self.entity.Yaw;
-            let body_yaw = self.entity.RotY;
             let result = super::pathfind::step_walk(
                 pos,
-                pitch,
-                yaw,
-                body_yaw,
+                self.entity.Pitch,
+                self.entity.Yaw,
+                self.entity.RotY,
                 &mut self.nav.walk_path,
                 delta,
             );
-            // step_walk advances XZ only; snap Y to the highest block surface
-            // under the pet's *footprint* so it steps up before the model's
-            // leading edge clips into a riser, and stays supported on a ledge
-            // until its base fully clears it. Footprint = Entity.Size (collision
-            // size x ModelScale) centered on Position, matching AABB_Make /
-            // Respawn_HighestSolidY. Uses pre-step feet_y as the search hint.
-            let mut new_pos = result.position;
-            let size = self.entity.Size;
-            let (hx, hz) = (size.x * 0.5, size.z * 0.5);
-            if let Some(surface_y) = super::pathfind::WorldGrid.ground_surface_y(
-                new_pos.x - hx,
-                new_pos.x + hx,
-                new_pos.z - hz,
-                new_pos.z + hz,
-                pos.y,
-            ) {
-                new_pos.y = surface_y;
-            }
-            self.entity.Position = new_pos;
+            // step_walk advances XZ only; Y is step_fall's job below.
+            pos = result.position;
             // Head looks at the goal; body faces the direction of travel.
             self.entity.Pitch = result.head_pitch;
             self.entity.Yaw = result.head_yaw;
             self.entity.RotY = result.body_yaw;
         }
+
+        // Gravity runs every frame, walking or not: a pet with no floor under
+        // it (walked off a ledge, summoned mid-air, ground broken away) falls
+        // instead of hanging there. The footprint is Entity.Size (collision
+        // size x ModelScale) centered on Position, matching AABB_Make /
+        // Respawn_HighestSolidY; the pre-move feet_y is the search hint.
+        if super::pathfind::world_is_loaded() {
+            let size = self.entity.Size;
+            let (hx, hz) = (size.x * 0.5, size.z * 0.5);
+            let fall = super::pathfind::step_fall(
+                &super::pathfind::WorldGrid,
+                pos.x - hx,
+                pos.x + hx,
+                pos.z - hz,
+                pos.z + hz,
+                pos.y,
+                self.fall_vy,
+                delta,
+            );
+            pos.y = fall.y;
+            self.fall_vy = fall.vy;
+            // Fell out of the world: nothing below can ever catch it, so
+            // recover like a stuck follow does.
+            teleport |= fall.y < 0.0;
+        }
+        self.entity.Position = pos;
+
         let e = self.entity.as_mut();
         // SAFETY: entity.Model is set at construction by Entity_SetModel and is
         // never null; entity is a valid Entity.

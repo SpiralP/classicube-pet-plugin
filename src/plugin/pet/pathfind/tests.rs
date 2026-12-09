@@ -565,9 +565,10 @@ fn step_walk_head_pitches_toward_a_lower_goal() {
 // ---------------------------------------------------------------------------
 
 /// Sample the column containing cell (x, z): point footprint at cell center.
+/// `drop = MAX_FALL` is the deepest drop the planner ever plans for.
 fn ground_at<G: Grid>(g: &G, x: i32, z: i32, feet_y: f32) -> Option<f32> {
     let (cx, cz) = (x as f32 + 0.5, z as f32 + 0.5);
-    g.ground_surface_y(cx, cx, cz, cz, feet_y)
+    g.ground_surface_y(cx, cx, cz, cz, feet_y, MAX_FALL as f32)
 }
 
 #[test]
@@ -587,10 +588,141 @@ fn ground_surface_y_none_over_void() {
 #[test]
 fn ground_surface_y_step_up_one() {
     // Support block at cell y=1 (top surface = 2.0); pet feet currently at 1.0.
-    // GROUND_STEP_TOLERANCE=0.5: hi = floor(1.5) = 1, which reaches cell 1.
+    // STEP_UP=1.0: hi = floor(1 + 1) = 2, which reaches cell 1.
     let mut g = FakeGrid::new(10, 5, 10);
     g.set_solid(6, 1, 6);
     assert_eq!(ground_at(&g, 6, 6, 1.0), Some(2.0));
+}
+
+#[test]
+fn ground_surface_y_refuses_walls_taller_than_one_block() {
+    // Flat ground top=1.0; a 2-high wall standing on it (cells 1 and 2, top
+    // 3.0) must not offer the pet a climb: the wall's top is out of STEP_UP
+    // reach and its lower block has another block stacked on it, so the only
+    // thing the column can support is the ground the pet already stands on.
+    let mut g = FakeGrid::new(10, 6, 10);
+    g.fill_floor(0);
+    g.set_solid(6, 1, 5);
+    g.set_solid(6, 2, 5);
+    assert_eq!(
+        g.ground_surface_y(5.4, 6.1, 5.4, 5.6, 1.0, MAX_FALL as f32),
+        Some(1.0),
+        "footprint overlapping the wall stays at ground level"
+    );
+    // With nothing under it to stand on, a 2-high wall column offers nothing.
+    let mut g = FakeGrid::new(10, 6, 10);
+    g.set_solid(6, 1, 5);
+    g.set_solid(6, 2, 5);
+    assert_eq!(ground_at(&g, 6, 5, 1.0), None);
+}
+
+#[test]
+fn ground_surface_y_climbs_a_one_block_step() {
+    // Same shape, one block shorter: walking into a single block steps onto it.
+    let mut g = FakeGrid::new(10, 6, 10);
+    g.fill_floor(0);
+    g.set_solid(6, 1, 5);
+    assert_eq!(
+        g.ground_surface_y(5.4, 6.1, 5.4, 5.6, 1.0, MAX_FALL as f32),
+        Some(2.0)
+    );
+}
+
+#[test]
+fn ground_surface_y_ignores_ground_below_the_frame_drop() {
+    // Ground top=1.0, feet at 5.0: a short frame has not reached it yet, so
+    // there is nothing to stand on and the pet keeps falling.
+    let mut g = FakeGrid::new(10, 6, 10);
+    g.fill_floor(0);
+    assert_eq!(
+        g.ground_surface_y(5.5, 5.5, 5.5, 5.5, 5.0, 0.5),
+        None,
+        "0.5 of drop is not enough to reach ground 4 blocks down"
+    );
+    assert_eq!(
+        g.ground_surface_y(5.5, 5.5, 5.5, 5.5, 5.0, 4.5),
+        Some(1.0),
+        "a frame that covers the whole fall lands"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// step_fall
+// ---------------------------------------------------------------------------
+
+const FRAME: f32 = 1.0 / 60.0;
+
+#[test]
+fn step_fall_leaves_a_grounded_pet_alone() {
+    let mut g = FakeGrid::new(10, 6, 10);
+    g.fill_floor(0);
+    let fall = step_fall(&g, 5.5, 5.5, 5.5, 5.5, 1.0, 0.0, FRAME);
+    assert_eq!(fall.y, 1.0);
+    assert_eq!(fall.vy, 0.0);
+}
+
+#[test]
+fn step_fall_climbs_one_block_while_walking() {
+    let mut g = FakeGrid::new(10, 6, 10);
+    g.fill_floor(0);
+    g.set_solid(6, 1, 5);
+    let fall = step_fall(&g, 5.4, 6.1, 5.4, 5.6, 1.0, 0.0, FRAME);
+    assert_eq!(fall.y, 2.0);
+    assert_eq!(fall.vy, 0.0);
+}
+
+#[test]
+fn step_fall_accelerates_then_lands_on_the_floor() {
+    // Feet at 6.0, floor top at 1.0: a 5 block drop takes many frames (it is a
+    // fall, not a snap), never goes below the floor, and ends exactly on it.
+    let mut g = FakeGrid::new(10, 10, 10);
+    g.fill_floor(0);
+    let mut y = 6.0_f32;
+    let mut vy = 0.0_f32;
+    let (mut frames, mut last_drop) = (0, 0.0_f32);
+    loop {
+        let fall = step_fall(&g, 5.5, 5.5, 5.5, 5.5, y, vy, FRAME);
+        frames += 1;
+        let drop = y - fall.y;
+        assert!((0.0..=MAX_STEP_PER_FRAME).contains(&drop), "drop {drop}");
+        assert!(fall.y >= 1.0, "fell through the floor to {}", fall.y);
+        if fall.vy < 0.0 {
+            assert!(drop + 1e-6 >= last_drop, "fall must not slow down");
+        }
+        last_drop = drop;
+        y = fall.y;
+        vy = fall.vy;
+        if vy == 0.0 {
+            break;
+        }
+        assert!(frames < 600, "should land within 10 seconds");
+    }
+    assert_eq!(y, 1.0);
+    assert!(frames > 3, "landed in {frames} frames, that is a snap");
+}
+
+#[test]
+fn step_fall_drops_through_the_void_forever() {
+    let g = FakeGrid::new(10, 10, 10);
+    let mut y = 4.0_f32;
+    let mut vy = 0.0_f32;
+    for _ in 0..60 {
+        let fall = step_fall(&g, 5.5, 5.5, 5.5, 5.5, y, vy, FRAME);
+        assert!(fall.y < y && fall.vy < 0.0);
+        y = fall.y;
+        vy = fall.vy;
+    }
+    assert!(y < 0.0, "a pet over the void falls out of the world");
+}
+
+#[test]
+fn step_fall_caps_the_per_frame_drop() {
+    // A stalled frame must not teleport the pet through a floor.
+    let mut g = FakeGrid::new(10, 10, 10);
+    g.fill_floor(0);
+    let fall = step_fall(&g, 5.5, 5.5, 5.5, 5.5, 3.0, 0.0, 100.0);
+    assert_eq!(fall.y, 3.0 - MAX_STEP_PER_FRAME);
+    assert!(fall.vy < 0.0);
 }
 
 #[test]
@@ -603,8 +735,9 @@ fn ground_surface_y_step_down_one() {
 
 #[test]
 fn ground_surface_y_step_down_max_fall_boundary_inclusive() {
-    // Support block at exactly floor(feet) - MAX_FALL - 1 (deepest cell in window).
-    // feet=4.0 -> lo = 4 - 3 - 1 = 0; solid at y=0 must be found.
+    // Support block at exactly floor(feet) - MAX_FALL - 1 (deepest cell in the
+    // MAX_FALL drop window). feet=4.0 -> lo = 4 - 3 - 1 = 0; solid at y=0 must
+    // be found.
     let mut g = FakeGrid::new(10, 10, 10);
     g.set_solid(5, 0, 5);
     assert_eq!(
@@ -616,8 +749,7 @@ fn ground_surface_y_step_down_max_fall_boundary_inclusive() {
 
 #[test]
 fn ground_surface_y_step_down_beyond_max_fall_returns_none() {
-    // Support is one cell deeper than the window; should return None.
-    // feet=4.0 -> lo=0; solid only at y=-1 (out of FakeGrid bounds -> not solid).
+    // Nothing solid in the MAX_FALL window: the pet keeps falling.
     let g = FakeGrid::new(10, 10, 10);
     assert_eq!(
         ground_at(&g, 5, 5, 4.0),
@@ -674,12 +806,12 @@ fn ground_surface_y_footprint_steps_up_when_edge_reaches_higher_block() {
     g.set_solid(5, 0, 5);
     g.set_solid(6, 1, 5);
     assert_eq!(
-        g.ground_surface_y(5.9, 6.1, 5.4, 5.6, 1.0),
+        g.ground_surface_y(5.9, 6.1, 5.4, 5.6, 1.0, MAX_FALL as f32),
         Some(2.0),
         "footprint over the step edge should snap up"
     );
     assert_eq!(
-        g.ground_surface_y(5.4, 5.6, 5.4, 5.6, 1.0),
+        g.ground_surface_y(5.4, 5.6, 5.4, 5.6, 1.0, MAX_FALL as f32),
         Some(1.0),
         "footprint confined to the low cell should stay low"
     );
@@ -694,12 +826,12 @@ fn ground_surface_y_footprint_stays_on_ledge_until_clear() {
     g.set_solid(5, 1, 5);
     g.set_solid(6, 0, 5);
     assert_eq!(
-        g.ground_surface_y(5.4, 6.1, 5.4, 5.6, 2.0),
+        g.ground_surface_y(5.4, 6.1, 5.4, 5.6, 2.0, MAX_FALL as f32),
         Some(2.0),
         "still overlapping the high cell -> stay on the ledge"
     );
     assert_eq!(
-        g.ground_surface_y(6.0, 6.4, 5.4, 5.6, 2.0),
+        g.ground_surface_y(6.0, 6.4, 5.4, 5.6, 2.0, MAX_FALL as f32),
         Some(1.0),
         "footprint fully cleared the high cell -> drop to low"
     );

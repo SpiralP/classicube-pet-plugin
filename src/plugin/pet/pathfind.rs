@@ -8,7 +8,12 @@ use classicube_sys::{
     CollideType_COLLIDE_SOLID, Vec3, World, World_GetBlock,
 };
 
-pub const GROUND_STEP_TOLERANCE: f32 = 0.5; // ClassiCube StepSize (EntityComponents.c:729)
+/// Most the pet's feet may rise in one frame: one block, matching the
+/// planner's `cell_successors` step-up rule.
+pub const STEP_UP: f32 = 1.0;
+/// Fall acceleration, blocks/sec^2. ClassiCube's player gravity is 0.08
+/// blocks/tick^2 at 20 ticks/sec.
+pub const FALL_GRAVITY: f32 = 0.08 * 20.0 * 20.0;
 use pathfinding::prelude::astar;
 
 pub const WALK_SPEED: f32 = 2.0; // blocks/sec
@@ -78,17 +83,26 @@ pub trait Grid {
         y as f32 + 1.0
     }
 
-    /// World-Y the pet's feet rest on, given its horizontal footprint
-    /// `[min_x, max_x] x [min_z, max_z]` (world coords) and current `feet_y`.
+    /// World-Y of the surface the pet's feet rest on this frame, given its
+    /// horizontal footprint `[min_x, max_x] x [min_z, max_z]` (world coords),
+    /// its current `feet_y`, and the distance `drop` its feet fall this frame.
     ///
-    /// Scans every cell column the footprint overlaps; for each, finds the
-    /// highest solid cell from one `GROUND_STEP_TOLERANCE` above the feet down
-    /// to `MAX_FALL + 1` below, and returns the **maximum** `surface_top`
-    /// across all columns -- mirroring `Respawn_HighestSolidY` (World.c).
-    /// `None` if no column has anything standable in range. Taking the max
-    /// makes the pet step up as soon as its footprint reaches a higher block
-    /// (no model-into-riser clip) and stay supported on a ledge until the
-    /// footprint fully clears it.
+    /// Scans every cell column the footprint overlaps for the highest solid
+    /// top in `feet_y - drop ..= feet_y + STEP_UP` -- so the pet climbs at most
+    /// one block and only lands on ground it actually reached this frame -- and
+    /// returns the **maximum** across columns, mirroring
+    /// `Respawn_HighestSolidY` (World.c). Taking the max makes the pet step up
+    /// as soon as its footprint reaches a higher block (no model-into-riser
+    /// clip) and stay supported on a ledge until the footprint fully clears it.
+    /// `None` when no column has anything to stand on in range: the pet keeps
+    /// falling.
+    ///
+    /// A surface above the feet is a step up, accepted only when the body cell
+    /// above the supporting block is clear. Otherwise a pet walking into a
+    /// wall would climb it: the column it overlaps offers the wall's top as the
+    /// highest surface, and each frame another block of the wall enters reach.
+    /// The check is per column, so a footprint straddling a step and a wall can
+    /// still clip the wall's corner.
     fn ground_surface_y(
         &self,
         min_x: f32,
@@ -96,15 +110,8 @@ pub trait Grid {
         min_z: f32,
         max_z: f32,
         feet_y: f32,
+        drop: f32,
     ) -> Option<f32> {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "ClassiCube world coordinates fit in i32"
-        )]
-        let (hi, lo) = (
-            (feet_y + GROUND_STEP_TOLERANCE).floor() as i32,
-            feet_y.floor() as i32 - MAX_FALL - 1,
-        );
         #[expect(
             clippy::cast_possible_truncation,
             reason = "ClassiCube world coordinates fit in i32"
@@ -115,18 +122,78 @@ pub trait Grid {
             min_z.floor() as i32,
             max_z.floor() as i32,
         );
+        let lowest = feet_y - drop;
+        let highest = feet_y + STEP_UP;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "ClassiCube world coordinates fit in i32"
+        )]
+        let (lo, hi) = (lowest.floor() as i32 - 1, highest.floor() as i32);
+
         let mut best: Option<f32> = None;
         for cx in cx0..=cx1 {
             for cz in cz0..=cz1 {
                 if let Some(s) = (lo..=hi).rev().find_map(|cy| {
-                    self.is_solid(cx, cy, cz)
-                        .then(|| self.surface_top(cx, cy, cz))
+                    if !self.is_solid(cx, cy, cz) {
+                        return None;
+                    }
+                    let top = self.surface_top(cx, cy, cz);
+                    if top < lowest || top > highest {
+                        return None;
+                    }
+                    // Stepping up: the pet's body would occupy the cell above
+                    // the block it stands on, so a block stacked there is a
+                    // wall, not a step.
+                    if top > feet_y && self.is_solid(cx, cy + 1, cz) {
+                        return None;
+                    }
+                    Some(top)
                 }) {
                     best = Some(best.map_or(s, |b| b.max(s)));
                 }
             }
         }
         best
+    }
+}
+
+/// Result of one frame of gravity.
+pub struct Fall {
+    /// Feet height after this frame.
+    pub y: f32,
+    /// Fall velocity, blocks/sec (negative = down). Zero once grounded.
+    pub vy: f32,
+}
+
+/// Apply gravity for one frame: accelerate, move the feet down by at most
+/// `MAX_STEP_PER_FRAME` so a stalled frame can't tunnel through a floor, then
+/// rest on the ground under the footprint. `vy` is <= 0 and is returned as 0
+/// on landing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "footprint, feet height, fall speed and frame delta are independent inputs"
+)]
+pub fn step_fall<G: Grid>(
+    g: &G,
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    feet_y: f32,
+    vy: f32,
+    delta: f32,
+) -> Fall {
+    let vy = vy - FALL_GRAVITY * delta;
+    let drop = (-vy * delta).min(MAX_STEP_PER_FRAME);
+    match g.ground_surface_y(min_x, max_x, min_z, max_z, feet_y, drop) {
+        Some(surface) => Fall {
+            y: surface,
+            vy: 0.0,
+        },
+        None => Fall {
+            y: feet_y - drop,
+            vy,
+        },
     }
 }
 
@@ -306,9 +373,9 @@ fn facing_pitch(dy: f32, horiz: f32) -> f32 {
 /// `MAX_STEP_PER_FRAME` so a stalled frame can't tunnel through walls.
 ///
 /// **Y is not written.** The returned `position.y` equals the input. The
-/// caller is responsible for snapping the feet to the block surface each frame
-/// via `Grid::ground_surface_y`; this keeps the pet on top of steps and partial
-/// blocks instead of gliding diagonally through block corners.
+/// caller is responsible for the vertical motion via `step_fall`; this keeps
+/// the pet on top of steps and partial blocks instead of gliding diagonally
+/// through block corners.
 ///
 /// Aims the **body** (`body_yaw` -> `entity.RotY`) at the next waypoint it is
 /// walking toward, and the **head** (`head_pitch`/`head_yaw` ->
