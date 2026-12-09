@@ -30,10 +30,17 @@ pub const MAX_TELEPORT_ASCENT: i32 = 4;
 /// advances the view a fraction of the `FOV_DEGREES` cone and no ground is
 /// skipped between scans.
 pub const LOOK_AROUND_RATE: f32 = 90.0;
-/// How many cells farther from the owner than the pet itself a wander goal may
-/// be: slack to drift along a wall face or step back around a corner, never
-/// enough to wander away from the player.
-pub const WANDER_DRIFT: i32 = 2;
+/// How far from where it got stuck the pet searches for a way around: a
+/// wander goal must stay inside this radius. Bounded on purpose -- a search
+/// that keeps mapping new ground must not walk away from the player.
+pub const WANDER_RADIUS: i32 = 12;
+/// Longest wander leg in cells, so a picked direction is walked a few blocks
+/// before the pet checks for a route again.
+pub const WANDER_LEG: i32 = 6;
+/// Wander goals come from this many of the farthest candidate cells, so a pet
+/// with no route strides across the ground it knows instead of shuffling in
+/// place, and consecutive attempts try different vantages.
+const WANDER_PICKS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FollowAction {
@@ -70,6 +77,9 @@ pub struct Nav {
     /// Advances every failed plan so the wander goal differs each time instead
     /// of ping-ponging between the same two cells.
     wander_tick: u32,
+    /// Where the pet stood when the current search began: wander goals stay
+    /// within `WANDER_RADIUS` of it. Cleared on a planned route.
+    search_origin: Option<Cell>,
 }
 
 impl Nav {
@@ -83,6 +93,7 @@ impl Nav {
             no_path_since: None,
             looking_around: false,
             wander_tick: 0,
+            search_origin: None,
         }
     }
 
@@ -107,6 +118,7 @@ impl Nav {
         self.walk_path.clear();
         self.follow_goal = None;
         self.looking_around = false;
+        self.search_origin = None;
     }
 
     /// The yaw for this frame when the pet has nowhere to walk, or `None` when
@@ -216,14 +228,16 @@ impl Nav {
             self.follow_goal = Some(owner);
             self.no_path_since = None;
             self.looking_around = false;
+            self.search_origin = None;
             return false;
         }
         // Do not teleport straight away: most routes are only missing because
         // the ground on the other side has not been looked at yet. Keep moving
-        // instead -- wander to a random mapped cell on the owner's side, which
-        // sweeps the view over new ground on the way and reads as searching
-        // for a way rather than standing there spinning.
-        match self.wander(me, owner, memory) {
+        // instead -- wander to the edge of what it has mapped, which sweeps the
+        // view over new ground on the way and reads as searching for a way
+        // rather than standing there spinning.
+        let origin = *self.search_origin.get_or_insert(me);
+        match self.wander(me, origin, memory) {
             Some(path) => {
                 self.walk_path = path;
                 self.looking_around = false;
@@ -248,38 +262,81 @@ impl Nav {
         false
     }
 
-    /// A walk to a random mapped cell no farther from the owner than the pet is
-    /// plus `WANDER_DRIFT`: how a pet with no route keeps looking for one.
-    /// Walking replays the perception cone over new ground, and picking a
-    /// different cell each failure lets it try another vantage point instead of
-    /// sweeping the same view forever.
-    fn wander(&mut self, me: Cell, owner: Cell, memory: &Memory) -> Option<VecDeque<Vec3>> {
+    /// A walk to the far edge of what the pet has mapped within
+    /// `WANDER_RADIUS`: how a pet with no route keeps looking for one. Walking
+    /// replays the perception cone over new ground, and picking a different
+    /// cell each failure lets it try another vantage point instead of sweeping
+    /// the same view forever.
+    fn wander(&mut self, me: Cell, origin: Cell, memory: &Memory) -> Option<VecDeque<Vec3>> {
         let grid = MemoryGrid(memory);
-        let mine = cell_distance(me, owner);
-        let candidates: Vec<Cell> = memory
+        let mut candidates: Vec<Cell> = memory
             .fresh_air()
             .filter(|&c| c != me && can_stand(&grid, c))
-            .filter(|&c| cell_distance(c, owner) <= mine + WANDER_DRIFT)
+            .filter(|&c| cell_distance(c, me) <= WANDER_LEG)
+            .filter(|&c| cell_distance(c, origin) <= WANDER_RADIUS)
             .collect();
         if candidates.is_empty() {
             return None;
         }
-        // Cheap LCG on the attempt counter: consecutive picks differ, and the
-        // sequence needs no more randomness than that (map order varies too).
+        // Cells with an unseen neighbour first: walking there points the cone
+        // at ground the pet has no map of yet, so the search maps new ground
+        // instead of re-walking what it already knows. Far first within each
+        // group, so the pet strides instead of shuffling. The rest stay in the
+        // list as fallbacks -- a lone edge cell can be a sliver of air seen
+        // over a wall, with no route to it at all.
+        candidates.sort_by_key(|&c| (!has_unseen_neighbour(memory, c), -cell_distance(c, me)));
         self.wander_tick = self
             .wander_tick
             .wrapping_mul(1_664_525)
             .wrapping_add(1_013_904_223);
-        let pick = candidates[self.wander_tick as usize % candidates.len()];
-        // The unreachable-candidate case is `plan`'s frontier fallback: creep
-        // to the nearest mapped cell that is reachable and closer to `pick`.
-        plan(memory, me, pick)
+        let far = candidates.len().min(WANDER_PICKS);
+        let start = self.wander_tick as usize % far;
+        // Try the far cells in turn: `plan` falls back to the frontier, but a
+        // cell cut off from the pet by unmapped ground has no route at all, and
+        // giving up on the first pick would just spin the head for a tick.
+        (0..far).find_map(|i| plan(memory, me, candidates[(start + i) % far]))
     }
 }
 
 /// Manhattan distance between two cells.
 fn cell_distance(a: Cell, b: Cell) -> i32 {
     (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()
+}
+
+/// Whether any horizontal neighbour of `c` has never been seen: stepping onto
+/// `c` and turning that way maps ground the pet has no memory of yet.
+fn has_unseen_neighbour(memory: &Memory, c: Cell) -> bool {
+    neighbours(c).any(|n| !memory.is_air(n) && !memory.is_wall(n))
+}
+
+/// The four horizontal neighbours of `c`.
+fn neighbours(c: Cell) -> impl Iterator<Item = Cell> {
+    [(1, 0), (-1, 0), (0, 1), (0, -1)]
+        .into_iter()
+        .map(move |(dx, dz)| Cell {
+            x: c.x + dx,
+            z: c.z + dz,
+            ..c
+        })
+}
+
+/// Whether `from` is pressed against a wall between it and `goal`: the cell one
+/// step toward the goal on an axis it differs on is a solid the pet has already
+/// seen. Creeping there cannot open a route -- the ground beyond is hidden
+/// behind the wall -- so the follow loop searches instead.
+fn wall_toward(memory: &Memory, from: Cell, goal: Cell) -> bool {
+    let dx = (goal.x - from.x).signum();
+    let dz = (goal.z - from.z).signum();
+    (dx != 0
+        && memory.is_wall(Cell {
+            x: from.x + dx,
+            ..from
+        }))
+        || (dz != 0
+            && memory.is_wall(Cell {
+                z: from.z + dz,
+                ..from
+            }))
 }
 
 /// A* over the pet's memory from `me` to `goal`, as world-space waypoints.
@@ -296,10 +353,26 @@ fn cell_distance(a: Cell, b: Cell) -> i32 {
 /// one stays inside that cell or the neighbour -- no corner cutting.
 pub(super) fn plan(memory: &Memory, me: Cell, goal: Cell) -> Option<VecDeque<Vec3>> {
     let grid = MemoryGrid(memory);
-    let path = find_path(&grid, me, goal, MAX_EXPLORED_NODES).or_else(|| {
-        let frontier = frontier(&grid, memory, goal)?;
-        find_path(&grid, me, frontier, MAX_EXPLORED_NODES)
-    })?;
+    if let Some(path) = to_waypoints(find_path(&grid, me, goal, MAX_EXPLORED_NODES)) {
+        return Some(path);
+    }
+    let frontier = frontier(&grid, memory, goal)?;
+    // The frontier is the edge of known ground toward the goal: walking there
+    // is how the pet sees further, so it keeps creeping -- even along a wall
+    // face, while that face still has unseen cells beside it. A frontier with
+    // a wall toward the goal and nothing unseen beside it is a dead end: the
+    // ground beyond is hidden and arriving reveals nothing, so the follow loop
+    // wanders instead.
+    if wall_toward(memory, frontier, goal) && !has_unseen_neighbour(memory, frontier) {
+        return None;
+    }
+    to_waypoints(find_path(&grid, me, frontier, MAX_EXPLORED_NODES))
+}
+
+/// The waypoints to walk for a cell `path`: the cell the pet already stands in
+/// is dropped, so `None` means there is nothing to walk.
+fn to_waypoints(path: Option<Vec<Cell>>) -> Option<VecDeque<Vec3>> {
+    let path = path?;
     (path.len() >= 2).then(|| waypoints(&path[1..]))
 }
 

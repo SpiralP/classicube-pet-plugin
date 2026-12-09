@@ -280,7 +280,7 @@ fn walled_off_memory() -> Memory {
 }
 
 #[test]
-fn a_pet_with_no_route_wanders_toward_the_owner_instead_of_spinning() {
+fn a_pet_with_no_route_wanders_instead_of_spinning() {
     let m = walled_off_memory();
     let me = cell(1, 1, 0);
     let owner = cell(4, 1, 0);
@@ -295,13 +295,92 @@ fn a_pet_with_no_route_wanders_toward_the_owner_instead_of_spinning() {
     let goal = Cell::from_pos(*nav.walk_path.back().unwrap());
     assert_ne!(goal, me);
     assert!(
-        cell_distance(goal, owner) <= cell_distance(me, owner) + WANDER_DRIFT,
+        nav.walk_path.len() >= 4,
+        "wandered a few cells instead of actually searching: {:?}",
+        path_cells(&nav)
+    );
+    assert!(
+        cell_distance(goal, owner) <= cell_distance(me, owner) + WANDER_RADIUS,
         "wandered away from the player: {goal:?}"
     );
     assert!(
         nav.walk_path.iter().all(|&w| m.is_air(Cell::from_pos(w))),
         "wandered over ground it has not mapped: {:?}",
         path_cells(&nav)
+    );
+}
+
+#[test]
+fn a_pet_does_not_creep_back_to_a_frontier_pressed_against_a_wall() {
+    let mut m = walled_off_memory();
+    let me = cell(1, 1, 0);
+    let owner = cell(4, 1, 0);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+
+    nav.update(pos(me), Some(owner), &m);
+    assert!(nav.is_walking(), "wanders first");
+    let arrived = Cell::from_pos(*nav.walk_path.back().unwrap());
+    nav.walk_path.clear();
+
+    // The nearest mapped cell to the owner is still the wall face the pet gave
+    // up at: creeping back there maps nothing new, so it searches instead.
+    m.advance(FOLLOW_REPLAN_INTERVAL + 0.1);
+    nav.update(pos(arrived), Some(owner), &m);
+    assert!(nav.is_walking(), "keeps searching");
+    assert_eq!(nav.follow_goal, None, "crept back to the wall face");
+    assert_ne!(Cell::from_pos(*nav.walk_path.back().unwrap()), me);
+}
+
+#[test]
+fn a_frontier_pressed_against_a_wall_is_not_crept_to() {
+    let m = walled_off_memory();
+    let me = cell(1, 1, 0);
+    // The nearest mapped cell to this owner is (1,1,3) -- not the pet's cell,
+    // but still a wall face on the pet's side of the wall.
+    let owner = cell(4, 1, 3);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+
+    nav.update(pos(me), Some(owner), &m);
+    assert_eq!(nav.follow_goal, None, "crept to the wall face");
+    assert!(nav.is_walking(), "wanders instead");
+}
+
+#[test]
+fn a_far_owner_over_open_ground_is_crept_toward() {
+    // Flat mapped ground with the owner past its edge: the frontier is the
+    // open edge of knowledge, where creeping maps more, not a dead end.
+    let m = memory_with(&[]);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+
+    nav.update(pos(cell(0, 1, 0)), Some(cell(20, 1, 0)), &m);
+    assert_eq!(
+        nav.follow_goal,
+        Some(cell(20, 1, 0)),
+        "wandered instead of creeping to the map edge"
+    );
+    assert_eq!(
+        Cell::from_pos(*nav.walk_path.back().unwrap()),
+        cell(12, 1, 0),
+        "the map edge toward the owner"
+    );
+    assert_eq!(nav.look_yaw(0.0, 0.1), None, "spinning");
+}
+
+#[test]
+fn a_wander_goal_does_not_need_unseen_ground_beside_it() {
+    // Open ground mapped all around: no cell with an unseen neighbour is close
+    // enough to pick, but the pet still has somewhere to walk -- an empty pick
+    // list here spun the head in place until the teleport valve fired.
+    let m = memory_with(&[]);
+    let mut nav = Nav::new();
+    let me = cell(0, 1, 0);
+
+    assert!(
+        nav.wander(me, me, &m).is_some(),
+        "spun with nothing to pick"
     );
 }
 
