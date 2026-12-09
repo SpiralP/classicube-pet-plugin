@@ -1,9 +1,6 @@
 use classicube_sys::{PackedCol_A, PackedCol_G, PackedCol_R};
 
-use super::{
-    super::{OBSERVE_DOWN, OBSERVE_RADIUS, OBSERVE_UP, Seen},
-    *,
-};
+use super::{super::Seen, *};
 use crate::plugin::pet::memory::WALL_TTL;
 
 fn cell(x: i32, y: i32, z: i32) -> Cell {
@@ -34,17 +31,15 @@ fn memory_with_solid(solid: &[(i32, i32, i32)]) -> Memory {
     m
 }
 
-/// Checkerboard of fresh walls filling the observed cylinder: never merges
-/// along X, so every cell stays its own box.
-fn checkerboard() -> Memory {
+/// Checkerboard of fresh walls spanning `radius` cells around the origin: never
+/// merges, so every cell stays its own box.
+fn checkerboard(radius: i32) -> Memory {
     let mut m = Memory::new();
-    let center = cell(0, 1, 0);
-    for dx in -OBSERVE_RADIUS..=OBSERVE_RADIUS {
-        for dz in -OBSERVE_RADIUS..=OBSERVE_RADIUS {
-            for dy in -OBSERVE_DOWN..=OBSERVE_UP {
-                let c = cell(center.x + dx, center.y + dy, center.z + dz);
-                if (c.x + c.y + c.z) % 2 == 0 {
-                    m.cells.insert(c, (Seen::Solid, 0.0));
+    for x in -radius..=radius {
+        for y in -radius..=radius {
+            for z in -radius..=radius {
+                if (x + y + z) % 2 == 0 {
+                    m.cells.insert(cell(x, y, z), (Seen::Solid, 0.0));
                 }
             }
         }
@@ -56,7 +51,7 @@ fn checkerboard() -> Memory {
 fn a_single_wall_becomes_one_box() {
     let m = memory_with_solid(&[(0, 1, 0)]);
     assert_eq!(
-        visible_slabs(&m, v(0.5, 1.0, 0.5)),
+        merge(&m, v(0.5, 1.0, 0.5)),
         vec![slab((0, 1, 0), (1, 2, 1), STEPS - 1)]
     );
 }
@@ -65,7 +60,7 @@ fn a_single_wall_becomes_one_box() {
 fn adjacent_cells_merge_into_one_slab() {
     let m = memory_with_solid(&[(0, 1, 0), (1, 1, 0), (0, 1, 1), (1, 1, 1)]);
     assert_eq!(
-        visible_slabs(&m, v(1.0, 1.5, 1.0)),
+        merge(&m, v(1.0, 1.5, 1.0)),
         vec![slab((0, 1, 0), (2, 2, 2), STEPS - 1)],
         "2x2 of the same freshness must collapse into a single box"
     );
@@ -75,7 +70,7 @@ fn adjacent_cells_merge_into_one_slab() {
 fn a_wall_column_merges_along_y() {
     let m = memory_with_solid(&[(0, 1, 0), (0, 2, 0), (0, 3, 0)]);
     assert_eq!(
-        visible_slabs(&m, v(0.5, 2.0, 0.5)),
+        merge(&m, v(0.5, 2.0, 0.5)),
         vec![slab((0, 1, 0), (1, 4, 1), STEPS - 1)]
     );
 }
@@ -83,7 +78,7 @@ fn a_wall_column_merges_along_y() {
 #[test]
 fn a_gap_splits_the_slab() {
     let m = memory_with_solid(&[(0, 1, 0), (2, 1, 0)]);
-    assert_eq!(visible_slabs(&m, v(1.0, 1.5, 0.5)).len(), 2);
+    assert_eq!(merge(&m, v(1.0, 1.5, 0.5)).len(), 2);
 }
 
 #[test]
@@ -98,7 +93,7 @@ fn stale_walls_are_not_drawn() {
     let mut m = memory_with_solid(&[(0, 1, 0)]);
     m.advance(WALL_TTL + 0.1);
     assert!(
-        visible_slabs(&m, v(0.5, 1.0, 0.5)).is_empty(),
+        merge(&m, v(0.5, 1.0, 0.5)).is_empty(),
         "forgotten walls must vanish from the overlay"
     );
 }
@@ -107,42 +102,72 @@ fn stale_walls_are_not_drawn() {
 fn distant_cells_are_culled() {
     let m = memory_with_solid(&[(0, 1, 0)]);
 
-    let far = visible_slabs(&m, v(0.5 + VIEW_RADIUS + 1.0, 1.0, 0.5));
+    let far = merge(&m, v(0.5 + VIEW_RADIUS + 1.0, 1.0, 0.5));
     assert!(far.is_empty(), "cells past VIEW_RADIUS must not be drawn");
 
-    let near = visible_slabs(&m, v(0.5 + VIEW_RADIUS - 1.0, 1.0, 0.5));
+    let near = merge(&m, v(0.5 + VIEW_RADIUS - 1.0, 1.0, 0.5));
     assert_eq!(near.len(), 1, "cells inside VIEW_RADIUS must be drawn");
 }
 
 #[test]
-fn the_render_list_is_never_overrun() {
-    // A checkerboard never merges along X, so every remembered cell stays its
-    // own box and the cap has to kick in.
-    let m = checkerboard();
+fn the_vertex_list_is_never_overrun() {
+    // Every remembered cell stays its own box here, so the vertex budget has
+    // to kick in.
+    let m = checkerboard(13);
+    let center = v(0.5, 1.0, 0.5);
 
-    let slabs = visible_slabs(&m, v(0.5, 1.0, 0.5));
-    assert_eq!(slabs.len(), ID_COUNT);
+    let verts = vertices(&m, center, &VecDeque::new(), center);
+    assert_eq!(verts.len(), MAX_BOXES * VERTICES_PER_BOX);
 }
 
 #[test]
-fn the_cap_keeps_the_nearest_slabs() {
+fn the_cap_keeps_the_nearest_boxes() {
     let center = v(0.5, 1.0, 0.5);
-    let m = checkerboard();
+    let m = checkerboard(13);
 
     let mut all: Vec<f32> = merge(&m, center)
         .iter()
-        .map(|s| dist2(s.middle(), center))
+        .map(|s| dist2(middle(s.min, s.max), center))
         .collect();
     all.sort_unstable_by(f32::total_cmp);
 
-    let kept = visible_slabs(&m, center);
-    assert_eq!(kept.len(), ID_COUNT);
-    let limit = all[ID_COUNT - 1];
-    for slab in &kept {
+    let kept = capped(boxes(&m, center, &VecDeque::new()), center);
+    assert_eq!(kept.len(), MAX_BOXES);
+    let limit = all[MAX_BOXES - 1];
+    for (min, max, _) in &kept {
         assert!(
-            dist2(slab.middle(), center) <= limit + 0.001,
-            "every kept slab must be among the nearest ones"
+            dist2(middle(*min, *max), center) <= limit + 0.001,
+            "every kept box must be among the nearest ones"
         );
+    }
+}
+
+#[test]
+fn boxes_are_drawn_back_to_front() {
+    let m = memory_with_solid(&[(0, 1, 0), (0, 1, 10)]);
+    let eye = v(0.5, 1.5, 0.5);
+
+    let verts = vertices(&m, eye, &VecDeque::new(), eye);
+    assert_eq!(verts.len(), 2 * VERTICES_PER_BOX);
+    assert!(
+        verts[0].z > 5.0,
+        "the far box must be streamed first so it blends underneath"
+    );
+    assert!(verts[VERTICES_PER_BOX].z < 5.0);
+}
+
+#[test]
+fn a_box_draws_six_faces_around_its_cell() {
+    let mut verts = Vec::new();
+    let color = box_color(STEPS - 1);
+    push_faces(&mut verts, cell(1, 2, 3), cell(2, 3, 4), color);
+
+    assert_eq!(verts.len(), VERTICES_PER_BOX);
+    for vert in &verts {
+        assert_eq!(vert.Col, color);
+        assert!((1.0 - FACE_OFFSET..=2.0 + FACE_OFFSET).contains(&vert.x));
+        assert!((2.0 - FACE_OFFSET..=3.0 + FACE_OFFSET).contains(&vert.y));
+        assert!((3.0 - FACE_OFFSET..=4.0 + FACE_OFFSET).contains(&vert.z));
     }
 }
 
@@ -175,17 +200,4 @@ fn the_path_is_drawn_before_the_walls() {
         "walls follow the path"
     );
     assert_eq!(boxes.len(), 3);
-}
-
-#[test]
-fn a_full_path_leaves_no_room_for_walls() {
-    let m = memory_with_solid(&[(0, 1, 0)]);
-    let path: VecDeque<Vec3> = std::iter::repeat(v(0.5, 1.0, 0.5)).take(ID_COUNT).collect();
-
-    let boxes = boxes(&m, v(0.5, 1.0, 0.5), &path);
-    assert_eq!(boxes.len(), ID_COUNT);
-    assert!(
-        boxes.iter().all(|b| b.2 == PATH_COLOR),
-        "the path must survive the id cap"
-    );
 }

@@ -15,6 +15,7 @@ use classicube_helpers::{
     events::gfx::{ContextLostEventHandler, ContextRecreatedEventHandler},
     local_player_vtable_hook::{LocalPlayerVTableHook, LocalPlayerVTableHooks},
 };
+use classicube_sys::OwnedScreen;
 use pathfind::Cell;
 use tracing::debug;
 
@@ -41,6 +42,8 @@ pub struct PetModule {
         reason = "kept alive to preserve the Weak handles in PET and the render closure"
     )]
     pet: Rc<RefCell<PetEntity>>,
+    // Memory overlay draw screen; dropping it unregisters from the GUI.
+    _overlay: OwnedScreen,
     // RAII graphics context event handlers for pet skin texture lifecycle.
     _ctx_lost: ContextLostEventHandler,
     _ctx_recreated: ContextRecreatedEventHandler,
@@ -69,9 +72,8 @@ impl PetModule {
                         // borrow first (bring_pet_to_player re-borrows PET).
                         bring_pet_to_player();
                     }
-                    // Debug overlay: queue the remembered cells as engine
-                    // selection boxes; they render after the map, under the
-                    // held item and the HUD.
+                    // Debug overlay: snapshot the remembered cells for our
+                    // GUI screen to draw after the map.
                     let pet = pet.borrow();
                     memory::overlay::update(&pet.memory, pet.position(), &pet.nav.walk_path);
                 }
@@ -82,6 +84,7 @@ impl PetModule {
         Self {
             hook: Some(LocalPlayerVTableHook::install(hooks)),
             pet,
+            _overlay: memory::overlay::install(),
             _ctx_lost: ctx_lost,
             _ctx_recreated: ctx_recreated,
         }
@@ -112,7 +115,7 @@ impl Module for PetModule {
 
     fn free(&mut self) {
         self.hook = None;
-        // Releases the overlay's selection boxes and resets its state.
+        // Releases the overlay's vertex buffer and resets its state.
         memory::overlay::shutdown();
         // Release the owned GPU texture and unsubscribe context handlers (done
         // automatically when _ctx_lost/_ctx_recreated drop after this fn).
