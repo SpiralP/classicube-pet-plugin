@@ -199,7 +199,8 @@ impl PetEntity {
             );
             // step_walk advances XZ only; Y is step_fall's job below.
             pos = result.position;
-            // Head looks at the goal; body faces the direction of travel.
+            // Body and head both turn toward the travel direction, eased by
+            // TURN_RATE; the head pitch levels off.
             self.entity.Pitch = result.head_pitch;
             self.entity.Yaw = result.head_yaw;
             self.entity.RotY = result.body_yaw;
@@ -221,8 +222,8 @@ impl PetEntity {
             }
         }
         // A neck only turns so far: when the head ends up more than
-        // `MAX_HEAD_TURN` from the body (the stuck sweep, an idle look behind,
-        // a goal behind the travel direction), the body follows it.
+        // `MAX_HEAD_TURN` from the body (the stuck sweep, an idle look behind),
+        // the body follows it.
         self.entity.RotY = reachable_body_yaw(self.entity.RotY, self.entity.Yaw);
 
         // Gravity runs every frame, walking or not: a pet with no floor under

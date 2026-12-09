@@ -17,6 +17,10 @@ pub const FALL_GRAVITY: f32 = 0.08 * 20.0 * 20.0;
 use pathfinding::prelude::astar;
 
 pub const WALK_SPEED: f32 = 2.0; // blocks/sec
+/// Degrees per second the pet turns its body and head toward the direction of
+/// travel. A 90 degree corner at `WALK_SPEED` is turned in half a block, so
+/// the pet reads as turning into the corner instead of snapping around it.
+pub const TURN_RATE: f32 = 360.0;
 pub const MAX_STEP_PER_FRAME: f32 = 0.9; // blocks; < 1 cell prevents tunneling on large delta
 pub const MAX_FALL: i32 = 3; // cells
 pub const MAX_PATH_DISTANCE: i32 = 64; // horizontal Manhattan cap before teleport fallback
@@ -334,19 +338,19 @@ pub fn find_path<G: Grid>(
 /// ClassiCube draws an entity with two independent rotations (see
 /// `Entity_GetTransform` + `Model.c`): the whole model is rotated by `RotY`
 /// (the **body** yaw), and head parts get an extra `Yaw - RotY` so the head's
-/// absolute facing is `Yaw`. We exploit that to let the pet's body face where
-/// it walks while its head keeps looking at the goal.
+/// absolute facing is `Yaw`. While walking both turn toward the direction of
+/// travel, each eased at `TURN_RATE` so corners read as the pet turning rather
+/// than snapping.
 pub struct WalkResult {
     /// XZ advanced toward the next waypoint; **Y is left equal to the input
     /// `position.y`** -- the caller is responsible for snapping feet to the
     /// block surface via `Grid::ground_surface_y`.
     pub position: Vec3,
-    /// `entity.Pitch` -- head pitch, tilted toward the goal.
+    /// `entity.Pitch` -- head pitch, eased toward level.
     pub head_pitch: f32,
-    /// `entity.Yaw` -- head yaw, aimed at the goal (the last waypoint).
+    /// `entity.Yaw` -- head yaw, eased toward the direction of travel.
     pub head_yaw: f32,
-    /// `entity.RotY` -- body yaw, facing the direction of travel (next
-    /// waypoint).
+    /// `entity.RotY` -- body yaw, eased toward the direction of travel.
     pub body_yaw: f32,
 }
 
@@ -368,6 +372,13 @@ fn facing_pitch(dy: f32, horiz: f32) -> f32 {
     (-dy).atan2(horiz).to_degrees()
 }
 
+/// Ease `from` toward `to` by at most `max_step` degrees along the shorter way
+/// around the circle.
+fn turn_toward(from: f32, to: f32, max_step: f32) -> f32 {
+    let delta = (to - from + 180.0).rem_euclid(360.0) - 180.0;
+    from + delta.clamp(-max_step, max_step)
+}
+
 /// The `(pitch, yaw)` that aims from `from` at `target`, in the convention
 /// above. `None` when both points coincide (the direction is undefined).
 pub(super) fn aim_at(from: Vec3, target: Vec3) -> Option<(f32, f32)> {
@@ -386,14 +397,12 @@ pub(super) fn aim_at(from: Vec3, target: Vec3) -> Option<(f32, f32)> {
 /// the pet on top of steps and partial blocks instead of gliding diagonally
 /// through block corners.
 ///
-/// Aims the **body** (`body_yaw` -> `entity.RotY`) at the next waypoint it is
-/// walking toward, and the **head** (`head_pitch`/`head_yaw` ->
-/// `entity.Pitch`/`entity.Yaw`) at the goal -- the last waypoint in `path`,
-/// recomputed from the post-move position so the head tracks the goal as the
-/// pet closes in. Head aim still reads the goal's Y for pitch so the pet looks
-/// up/down toward higher or lower destinations. Angles that would be undefined
-/// (no horizontal component) fall back to the passed-in current values rather
-/// than snapping.
+/// Turns the **body** (`body_yaw` -> `entity.RotY`) and the **head**
+/// (`head_yaw` -> `entity.Yaw`) toward the direction of travel, each eased by
+/// at most `TURN_RATE * delta` degrees along the shorter way around the
+/// circle, and levels the head pitch (`head_pitch`) the same way. A frame that
+/// leaves the pet standing in the same horizontal direction (a purely-vertical
+/// waypoint, an empty path) leaves the angles at the passed-in current values.
 pub fn step_walk(
     position: Vec3,
     current_pitch: f32,
@@ -403,12 +412,8 @@ pub fn step_walk(
     delta: f32,
 ) -> WalkResult {
     let mut pos = position;
-    let mut body_yaw = current_body_yaw;
+    let mut travel: Option<f32> = None;
     let mut budget = (WALK_SPEED * delta).min(MAX_STEP_PER_FRAME);
-
-    // The goal is the final waypoint; it stays fixed for the whole walk (the
-    // path only shrinks from the front), so read it before consuming any.
-    let goal = path.back().copied();
 
     while budget > f32::EPSILON {
         let Some(&target) = path.front() else { break };
@@ -424,16 +429,15 @@ pub fn step_walk(
             continue;
         }
 
+        travel = Some(facing_yaw(dx, dz));
         if horiz <= budget {
-            // Reach this waypoint; face the direction of travel and snap XZ.
-            body_yaw = facing_yaw(dx, dz);
+            // Reach this waypoint and snap XZ to it.
             pos.x = target.x;
             pos.z = target.z;
             budget -= horiz;
             path.pop_front();
         } else {
             // Partial move toward waypoint (XZ only).
-            body_yaw = facing_yaw(dx, dz);
             let t = budget / horiz;
             pos.x += dx * t;
             pos.z += dz * t;
@@ -441,20 +445,14 @@ pub fn step_walk(
         }
     }
 
-    // Head looks at the goal from wherever the pet ended up this frame.
-    let (head_pitch, head_yaw) = match goal {
-        Some(goal) => {
-            let dx = goal.x - pos.x;
-            let dy = goal.y - pos.y;
-            let dz = goal.z - pos.z;
-            let horiz = (dx * dx + dz * dz).sqrt();
-            if horiz > f32::EPSILON {
-                (facing_pitch(dy, horiz), facing_yaw(dx, dz))
-            } else {
-                (current_pitch, current_yaw)
-            }
-        }
-        None => (current_pitch, current_yaw),
+    let step = TURN_RATE * delta;
+    let (head_pitch, head_yaw, body_yaw) = match travel {
+        Some(travel) => (
+            turn_toward(current_pitch, 0.0, step),
+            turn_toward(current_yaw, travel, step).rem_euclid(360.0),
+            turn_toward(current_body_yaw, travel, step).rem_euclid(360.0),
+        ),
+        None => (current_pitch, current_yaw, current_body_yaw),
     };
 
     WalkResult {

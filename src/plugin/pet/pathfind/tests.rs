@@ -495,29 +495,50 @@ fn step_walk_empty_path_returns_position_and_angles_unchanged() {
 }
 
 #[test]
-fn step_walk_body_faces_travel_when_moving_in_positive_x() {
-    // Moving +x: dx=1, dz=0. atan2(1, -0) = 90 degrees. Per Vec3_GetDirVector,
-    // yaw 90 faces +x, so +x travel is correctly aimed right.
+fn step_walk_eases_body_and_head_toward_travel() {
+    // Moving +x: dx=1, dz=0 => atan2(1, -0) = 90 degrees of travel. One 0.1 s
+    // frame turns both the body and the head TURN_RATE * 0.1 = 36 degrees
+    // toward it instead of snapping the body around the corner.
     let target = v(5.0, 0.0, 0.0);
     let mut path = VecDeque::from([target]);
     let result = step_walk(v(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, &mut path, 0.1);
     assert!(
-        (result.body_yaw - 90.0_f32).abs() < 1e-3,
-        "moving +x should give body_yaw ~90, got {}",
+        (result.body_yaw - 36.0_f32).abs() < 1e-3,
+        "body should have eased 36 deg toward +x (90), got {}",
+        result.body_yaw
+    );
+    assert!(
+        (result.head_yaw - 36.0_f32).abs() < 1e-3,
+        "head should turn with the body, got {}",
+        result.head_yaw
+    );
+}
+
+#[test]
+fn step_walk_turns_the_short_way_around() {
+    // Facing 170 degrees, travel is +x (yaw 90): the short way is -80, so one
+    // 36 degree step lands at 134 -- not 206, the long way around.
+    let target = v(5.0, 0.0, 0.0);
+    let mut path = VecDeque::from([target]);
+    let result = step_walk(v(0.0, 0.0, 0.0), 0.0, 0.0, 170.0, &mut path, 0.1);
+    assert!(
+        (result.body_yaw - 134.0_f32).abs() < 1e-3,
+        "expected the shorter -80 turn, got {}",
         result.body_yaw
     );
 }
 
 #[test]
-fn step_walk_body_faces_travel_when_moving_in_positive_z() {
+fn step_walk_faces_travel_when_moving_in_positive_z() {
     // Moving +z: dx=0, dz=1. atan2(0, -1) = 180 degrees. Per Vec3_GetDirVector,
-    // yaw 180 faces +z (forward), not yaw 0 which faces -z (backward).
+    // yaw 180 faces +z (forward), not yaw 0 which faces -z (backward). A long
+    // frame lets the turn finish.
     let target = v(0.0, 0.0, 5.0);
     let mut path = VecDeque::from([target]);
-    let result = step_walk(v(0.0, 0.0, 0.0), 0.0, 45.0, 45.0, &mut path, 0.1);
+    let result = step_walk(v(0.0, 0.0, 0.0), 0.0, 45.0, 45.0, &mut path, 0.5);
     assert!(
-        (result.body_yaw.abs() - 180.0_f32).abs() < 1e-3,
-        "moving +z should give body_yaw ~180, got {}",
+        (result.body_yaw - 180.0_f32).abs() < 1e-3,
+        "moving +z should give body_yaw 180, got {}",
         result.body_yaw
     );
 }
@@ -541,39 +562,14 @@ fn step_walk_keeps_body_yaw_unchanged_for_purely_vertical_move() {
 }
 
 #[test]
-fn step_walk_head_aims_at_goal_while_body_faces_next_waypoint() {
-    // Travel toward +z (first waypoint) while the goal sits off to the +x side.
-    // Body should face the travel direction (+z, yaw 180); head should aim at
-    // the far goal (+x, yaw ~90), proving the two rotations are decoupled.
-    let next = v(0.0, 0.0, 1.0);
-    let goal = v(100.0, 0.0, 0.0);
-    let mut path = VecDeque::from([next, goal]);
-    // Tiny delta: the pet barely advances along +z, so the head's view of the
-    // far goal stays essentially due +x.
-    let result = step_walk(v(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, &mut path, 0.01);
+fn step_walk_levels_the_head_pitch_while_walking() {
+    // Looking 60 degrees up when the walk starts: the head eases toward level
+    // by TURN_RATE * delta = 36 degrees per 0.1 s frame.
+    let mut path = VecDeque::from([v(5.0, 0.0, 0.0)]);
+    let result = step_walk(v(0.0, 0.0, 0.0), 60.0, 0.0, 0.0, &mut path, 0.1);
     assert!(
-        (result.body_yaw.abs() - 180.0_f32).abs() < 1e-3,
-        "body should face travel (+z, ~180), got {}",
-        result.body_yaw
-    );
-    assert!(
-        (result.head_yaw - 90.0_f32).abs() < 0.5,
-        "head should aim at the +x goal (~90), got {}",
-        result.head_yaw
-    );
-}
-
-#[test]
-fn step_walk_head_pitches_toward_a_lower_goal() {
-    // Goal is below and to the +x side; horizontal dist 3, drop of 3 => the head
-    // should pitch ~45 degrees down (positive pitch looks down).
-    let goal = v(3.0, -3.0, 0.0);
-    let mut path = VecDeque::from([goal]);
-    // Tiny delta so the pet stays ~at the origin and the geometry is clean.
-    let result = step_walk(v(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, &mut path, 0.0001);
-    assert!(
-        (result.head_pitch - 45.0_f32).abs() < 0.5,
-        "head should pitch ~45 down toward the lower goal, got {}",
+        (result.head_pitch - 24.0_f32).abs() < 1e-3,
+        "pitch should have eased 36 deg toward level, got {}",
         result.head_pitch
     );
 }
