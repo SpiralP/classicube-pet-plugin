@@ -35,6 +35,10 @@ struct SkinPixels {
     width: i32,
     height: i32,
     skin_type: u8,
+    /// UV scale compensating for the power-of-two padding, mirroring
+    /// ClassiCube's `EnsurePow2Skin`.
+    u_scale: f32,
+    v_scale: f32,
 }
 
 /// Sent as the User-Agent header on skin downloads, e.g.
@@ -116,6 +120,47 @@ pub fn calc_skin_type(width: i32, height: i32, pixels: &[BitmapCol]) -> u8 {
     SKIN_64X64
 }
 
+/// ClassiCube's `Math_NextPowOf2`: round up to the next power of two.
+fn next_pow_of_2(value: i32) -> i32 {
+    let mut next = 1;
+    while value > next {
+        next <<= 1;
+    }
+    next
+}
+
+/// Mirror ClassiCube's `EnsurePow2Skin`: pad a non-power-of-two skin up to the
+/// next power of two on a transparent background and return the UV scales that
+/// crop rendering back to the used region.
+///
+/// Required because `Gfx_CreateTexture2` calls `Process_Abort` (killing the
+/// game) on non-power-of-two bitmaps.
+fn ensure_pow2(
+    width: i32,
+    height: i32,
+    pixels: Vec<BitmapCol>,
+) -> (Vec<BitmapCol>, i32, i32, f32, f32) {
+    let new_width = next_pow_of_2(width);
+    let new_height = next_pow_of_2(height);
+    if new_width == width && new_height == height {
+        return (pixels, width, height, 1.0, 1.0);
+    }
+
+    let mut scaled = vec![0; (new_width * new_height) as usize];
+    for y in 0..height as usize {
+        let src = &pixels[y * width as usize..][..width as usize];
+        let dst = &mut scaled[y * new_width as usize..][..width as usize];
+        dst.copy_from_slice(src);
+    }
+    (
+        scaled,
+        new_width,
+        new_height,
+        width as f32 / new_width as f32,
+        height as f32 / new_height as f32,
+    )
+}
+
 // -- FFI / main-thread side --------------------------------------------------
 
 /// Kick off an async skin download for `skin_name`. The download runs on a
@@ -195,12 +240,16 @@ fn decode_skin(png_bytes: &[u8]) -> anyhow::Result<SkinPixels> {
     };
 
     let pixels = repack_rgba_to_bitmapcol(&rgba);
+    let (pixels, width, height, u_scale, v_scale) = ensure_pow2(width, height, pixels);
+    // Like upstream, the skin type is computed from the padded bitmap.
     let skin_type = calc_skin_type(width, height, &pixels);
     Ok(SkinPixels {
         pixels,
         width,
         height,
         skin_type,
+        u_scale,
+        v_scale,
     })
 }
 
@@ -228,18 +277,19 @@ fn build_texture_from_pixels() -> Option<OwnedGfxTexture> {
 ///
 /// Must be called from the main thread.
 fn apply_pixels(pixels: SkinPixels) {
-    let skin_type = pixels.skin_type;
+    let (skin_type, u_scale, v_scale) = (pixels.skin_type, pixels.u_scale, pixels.v_scale);
     PET_SKIN_PIXELS.with_borrow_mut(|slot| *slot = Some(pixels));
     let Some(tex) = build_texture_from_pixels() else {
         return;
     };
     let resource_id = tex.resource_id;
     PET_TEXTURE.with_borrow_mut(|slot| *slot = Some(tex));
-    apply_texture_to_entity(resource_id, skin_type);
+    apply_texture_to_entity(resource_id, skin_type, u_scale, v_scale);
 }
 
-/// Write a GPU texture resource ID and skin type onto the live pet entity.
-fn apply_texture_to_entity(resource_id: GfxResourceID, skin_type: u8) {
+/// Write a GPU texture resource ID, skin type and UV scales onto the live pet
+/// entity.
+fn apply_texture_to_entity(resource_id: GfxResourceID, skin_type: u8, u_scale: f32, v_scale: f32) {
     let Some(pet) = PET.with_borrow(Weak::upgrade) else {
         return;
     };
@@ -247,8 +297,8 @@ fn apply_texture_to_entity(resource_id: GfxResourceID, skin_type: u8) {
     let e = pet.entity.as_mut();
     e.TextureId = resource_id;
     e.SkinType = skin_type;
-    e.uScale = 1.0;
-    e.vScale = 1.0;
+    e.uScale = u_scale;
+    e.vScale = v_scale;
 }
 
 /// Put the live pet entity into the "no owned texture" state so
@@ -302,11 +352,14 @@ pub fn install_context_handlers() -> (ContextLostEventHandler, ContextRecreatedE
             return;
         };
         let resource_id = tex.resource_id;
-        let skin_type = PET_SKIN_PIXELS
-            .with_borrow(|opt| opt.as_ref().map(|sp| sp.skin_type))
-            .unwrap_or(SKIN_64X64);
+        let (skin_type, u_scale, v_scale) = PET_SKIN_PIXELS
+            .with_borrow(|opt| {
+                opt.as_ref()
+                    .map(|sp| (sp.skin_type, sp.u_scale, sp.v_scale))
+            })
+            .unwrap_or((SKIN_64X64, 1.0, 1.0));
         PET_TEXTURE.with_borrow_mut(|slot| *slot = Some(tex));
-        apply_texture_to_entity(resource_id, skin_type);
+        apply_texture_to_entity(resource_id, skin_type, u_scale, v_scale);
     });
 
     (lost, recreated)

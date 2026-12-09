@@ -45,6 +45,39 @@ fn repack_rgba_to_bitmapcol_green_alpha() {
 }
 
 #[test]
+fn next_pow_of_2_rounds_up() {
+    assert_eq!(next_pow_of_2(1), 1);
+    assert_eq!(next_pow_of_2(32), 32);
+    assert_eq!(next_pow_of_2(33), 64);
+    assert_eq!(next_pow_of_2(100), 128);
+}
+
+#[test]
+fn ensure_pow2_leaves_pow2_untouched() {
+    let pixels = vec![0xFFFF_FFFF; 64 * 32];
+    let (out, w, h, u, v) = ensure_pow2(64, 32, pixels.clone());
+    assert_eq!((w, h), (64, 32));
+    assert_eq!((u, v), (1.0, 1.0));
+    assert_eq!(out, pixels);
+}
+
+#[test]
+fn ensure_pow2_pads_and_scales() {
+    // 100x50 -> 128x64, source pixels kept in the top-left, rest transparent.
+    let pixels: Vec<u32> = (0..(100 * 50) as u32 + 1).collect();
+    let (out, w, h, u, v) = ensure_pow2(100, 50, pixels.clone());
+    assert_eq!((w, h), (128, 64));
+    assert_eq!(u, 100.0 / 128.0);
+    assert_eq!(v, 50.0 / 64.0);
+    assert_eq!(&out[..100], &pixels[..100]);
+    assert_eq!(out[100], 0);
+    assert_eq!(&out[128..228], &pixels[100..200]);
+    assert!(out[128 + 100..2 * 128].iter().all(|&p| p == 0));
+    assert!(out[50 * 128..].iter().all(|&p| p == 0));
+    assert_eq!(calc_skin_type(w, h, &out), SKIN_64X32);
+}
+
+#[test]
 fn calc_skin_type_legacy_64x32() {
     // width == height * 2 -> SKIN_64x32
     assert_eq!(calc_skin_type(64, 32, &[0u32; 64 * 32]), SKIN_64X32);
