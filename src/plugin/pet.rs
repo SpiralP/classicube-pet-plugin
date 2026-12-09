@@ -63,10 +63,16 @@ impl PetModule {
                 // non-null entity the engine passed into this dispatch.
                 unsafe { original(local_player, delta, t) };
                 // SAFETY: the hook only runs for the live local player entity.
-                let owner = pathfind::world_is_loaded()
-                    .then(|| Cell::from_pos(unsafe { (*local_player).Position }));
+                let local = pathfind::world_is_loaded().then(|| unsafe { &*local_player });
+                let owner = local.map(|p| Cell::from_pos(p.Position));
+                // The pet's head follows the owner's eyes while parked.
+                let owner_eye = local.map(|p| {
+                    let mut eye = p.Position;
+                    eye.y += entity::eye_height(p);
+                    eye
+                });
                 if let Some(pet) = weak.upgrade() {
-                    let teleport = pet.borrow_mut().update_and_render(delta, owner);
+                    let teleport = pet.borrow_mut().update_and_render(delta, owner, owner_eye);
                     if teleport {
                         // Pet is stuck: fall back to a teleport. Drops the pet
                         // borrow first (bring_pet_to_player re-borrows PET).

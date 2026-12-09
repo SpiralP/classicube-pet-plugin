@@ -1,5 +1,5 @@
 use super::*;
-use crate::plugin::pet::memory::WALL_TTL;
+use crate::plugin::pet::memory::{FOV_DEGREES, WALL_TTL};
 
 fn cell(x: i32, y: i32, z: i32) -> Cell {
     Cell { x, y, z }
@@ -236,6 +236,36 @@ fn a_failing_search_is_retried_on_the_interval_not_every_frame() {
 }
 
 #[test]
+fn a_stuck_pet_sweeps_its_view_slowly_until_a_route_shows_up() {
+    let m = memory_with(&BOX);
+    let mut nav = Nav::new();
+    nav.set_follow(true);
+    let me = pos(cell(0, 1, 0));
+    let owner = cell(5, 1, 0);
+
+    assert_eq!(nav.look_yaw(0.0, 1.0), None, "not stuck: never sweeps");
+    assert!(
+        !nav.update(me, Some(owner), &m),
+        "boxed in: no instant teleport"
+    );
+    assert!(nav.walk_path.is_empty());
+
+    // Stuck: it turns in place. Slow, so consecutive scans overlap instead of
+    // skipping ground: several seconds a turn, a frame is a small nudge.
+    let yaw = nav.look_yaw(0.0, 0.01).expect("stuck: sweeps the view");
+    assert!(yaw > 0.0 && yaw < FOV_DEGREES / 2.0);
+    assert!(360.0 / LOOK_AROUND_RATE >= 3.0, "turns slowly");
+
+    // Looking around pays off: a route exists again, so it walks and stops
+    // sweeping.
+    let mut open = memory_with(&[]);
+    open.advance(FOLLOW_REPLAN_INTERVAL);
+    assert!(!nav.update(me, Some(owner), &open));
+    assert!(nav.is_walking());
+    assert_eq!(nav.look_yaw(0.0, 0.1), None);
+}
+
+#[test]
 fn owner_moves_replan_immediately_after_a_good_plan() {
     let m = memory_with(&[]);
     let mut nav = Nav::new();
@@ -249,6 +279,22 @@ fn owner_moves_replan_immediately_after_a_good_plan() {
         FollowAction::Replan,
         "a planned path for another cell is stale even inside the interval"
     );
+}
+
+#[test]
+fn idle_head_tracking_only_applies_once_close_and_following() {
+    let m = memory_with(&[]);
+    let mut nav = Nav::new();
+    let me = pos(cell(0, 1, 0));
+
+    assert!(!nav.is_idle(), "not following: head stays put");
+
+    nav.set_follow(true);
+    nav.update(me, Some(cell(1, 1, 1)), &m);
+    assert!(nav.is_idle(), "close: parked beside the owner");
+
+    nav.update(me, Some(cell(9, 1, 0)), &m);
+    assert!(!nav.is_idle(), "out of range: walking again");
 }
 
 #[test]

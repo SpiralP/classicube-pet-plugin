@@ -11,11 +11,29 @@ use classicube_sys::{
 use super::{
     memory::Memory,
     nav::Nav,
-    pathfind::{Cell, Grid as _},
+    pathfind::{Cell, Grid as _, aim_at},
 };
 
 pub(super) const PET_MODEL: &str = "chicken";
 pub(super) const PET_MODEL_SCALE: f32 = 0.5;
+
+/// Max degrees the head may turn away from the body's forward direction.
+/// ClassiCube draws head parts rotated by `Yaw - RotY`, so a larger offset
+/// visibly breaks the neck.
+const MAX_HEAD_TURN: f32 = 90.0;
+
+/// The body yaw that keeps `head_yaw` within `MAX_HEAD_TURN` of it: when the
+/// head has turned farther the body follows, rather than the head overshooting.
+fn reachable_body_yaw(body_yaw: f32, head_yaw: f32) -> f32 {
+    let delta = (head_yaw - body_yaw + 180.0).rem_euclid(360.0) - 180.0;
+    if delta > MAX_HEAD_TURN {
+        head_yaw - MAX_HEAD_TURN
+    } else if delta < -MAX_HEAD_TURN {
+        head_yaw + MAX_HEAD_TURN
+    } else {
+        body_yaw
+    }
+}
 
 /// The spec passed to `Entity_SetModel`: model name plus a `|scale` suffix
 /// that ClassiCube parses into the entity's `ModelScale`.
@@ -154,10 +172,15 @@ impl PetEntity {
     /// Called every frame from the render hook to advance the walk (if any),
     /// apply gravity, and draw the pet. `delta` is the frame delta in seconds
     /// from ClassiCube's `RenderModel` callback; `owner` is the local player's
-    /// feet cell when in a world. Returns `true` when the pet should be
-    /// teleported to the owner (stuck, or fell out of the world). Must run on
-    /// the render thread.
-    pub fn update_and_render(&mut self, delta: f32, owner: Option<Cell>) -> bool {
+    /// feet cell and `owner_eye` their eye position, both `None` when there is
+    /// no world. Returns `true` when the pet should be teleported to the owner
+    /// (stuck, or fell out of the world). Must run on the render thread.
+    pub fn update_and_render(
+        &mut self,
+        delta: f32,
+        owner: Option<Cell>,
+        owner_eye: Option<Vec3>,
+    ) -> bool {
         if !self.spawned {
             return false;
         }
@@ -180,7 +203,27 @@ impl PetEntity {
             self.entity.Pitch = result.head_pitch;
             self.entity.Yaw = result.head_yaw;
             self.entity.RotY = result.body_yaw;
+        } else if let Some(yaw) = self.nav.look_yaw(self.entity.Yaw, delta) {
+            // No route: sweep only the head. Perception reads `Yaw` and so do
+            // ClassiCube's head parts (`Model_SetupState` rotates them by
+            // `Yaw - RotY`), so the pet visibly looks around while `RotY` keeps
+            // the body planted where it stood. The sweep maps the ground
+            // behind the pet so the next plan can route around instead of the
+            // pet standing blind until it teleports.
+            self.entity.Yaw = yaw;
+            self.entity.Pitch = 0.0;
+        } else if let (true, Some(eye)) = (self.nav.is_idle(), owner_eye) {
+            // Standing beside the owner: the head follows their eyes instead
+            // of freezing wherever the walk left it.
+            if let Some((pitch, yaw)) = aim_at(self.eye_position(), eye) {
+                self.entity.Pitch = pitch;
+                self.entity.Yaw = yaw;
+            }
         }
+        // A neck only turns so far: when the head ends up more than
+        // `MAX_HEAD_TURN` from the body (the stuck sweep, an idle look behind,
+        // a goal behind the travel direction), the body follows it.
+        self.entity.RotY = reachable_body_yaw(self.entity.RotY, self.entity.Yaw);
 
         // Gravity runs every frame, walking or not: a pet with no floor under
         // it (walked off a ledge, summoned mid-air, ground broken away) falls
@@ -215,6 +258,14 @@ impl PetEntity {
         teleport
     }
 
+    /// `Entity_GetEyePosition`, mirrored: where the pet sees from. The idle
+    /// head aim is computed from this rather than from the feet.
+    fn eye_position(&self) -> Vec3 {
+        let mut eye = self.entity.Position;
+        eye.y += eye_height(&self.entity);
+        eye
+    }
+
     /// Tick the memory clock and, when due, rescan the local area of the real
     /// world. FFI-touching (`WorldGrid`), so only reachable from the render
     /// hook -- never from tests.
@@ -240,29 +291,38 @@ extern "C" fn noop_despawn(_e: *mut Entity) {}
 
 extern "C" fn noop_set_location(_e: *mut Entity, _update: *mut LocationUpdate) {}
 
+/// `Entity_GetEyeHeight` mirrored: `Model->GetEyeY(e) * ModelScale.y`. Not
+/// `CC_API`, and the model is only reachable through the entity's raw pointer.
+/// A missing model or `GetEyeY` means no eye offset.
+pub(super) fn eye_height(e: &Entity) -> f32 {
+    // SAFETY: an entity's `Model` is set by `Entity_SetModel` and only cleared
+    // when it is freed; the callback only reads the entity.
+    unsafe {
+        let Some(get_eye_y) = e.Model.as_ref().and_then(|model| model.GetEyeY) else {
+            return 0.0;
+        };
+        get_eye_y(e as *const Entity as *mut Entity) * e.ModelScale.y
+    }
+}
+
 /// Mirror ClassiCube's `Entity_GetColor` (`Entity.c`): sample the world
 /// lighting engine at the pet's eye position so it darkens in shadow and
 /// brightens in light, exactly like a real player/bot. Returning
 /// `PACKEDCOL_WHITE` unconditionally made the pet fullbright.
 ///
 /// `Entity_GetEyePosition`/`IVec3_Floor` aren't `CC_API`, so the eye position
-/// is computed inline: `Position.y + model.GetEyeY(e) * ModelScale.y`, floored
-/// (matches `Entity_GetEyeHeight`). `Lighting.Color` is a `CC_VAR` global
-/// installed by the Lighting game component before any world renders; fall back
-/// to white if it is somehow unset (e.g. outside a world).
+/// is computed inline and floored (matches `Entity_GetEyeHeight`).
+/// `Lighting.Color` is a `CC_VAR` global installed by the Lighting game
+/// component before any world renders; fall back to white if it is somehow
+/// unset (e.g. outside a world).
 ///
 /// SAFETY: `e` is the live pet entity ClassiCube passes into `GetCol` on the
-/// render thread; `Model` is non-null (set at construction by
-/// `Entity_SetModel`).
+/// render thread.
 extern "C" fn get_col(e: *mut Entity) -> PackedCol {
     unsafe {
         let ent = &*e;
-        let eye_y = match (*ent.Model).GetEyeY {
-            Some(get_eye_y) => get_eye_y(e) * ent.ModelScale.y,
-            None => 0.0,
-        };
         let x = ent.Position.x.floor() as c_int;
-        let y = (ent.Position.y + eye_y).floor() as c_int;
+        let y = (ent.Position.y + eye_height(ent)).floor() as c_int;
         let z = ent.Position.z.floor() as c_int;
         match Lighting.Color {
             Some(color) => color(x, y, z),

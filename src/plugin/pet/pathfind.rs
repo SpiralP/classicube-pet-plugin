@@ -368,6 +368,15 @@ fn facing_pitch(dy: f32, horiz: f32) -> f32 {
     (-dy).atan2(horiz).to_degrees()
 }
 
+/// The `(pitch, yaw)` that aims from `from` at `target`, in the convention
+/// above. `None` when both points coincide (the direction is undefined).
+pub(super) fn aim_at(from: Vec3, target: Vec3) -> Option<(f32, f32)> {
+    let (dx, dy, dz) = (target.x - from.x, target.y - from.y, target.z - from.z);
+    let horiz = (dx * dx + dz * dz).sqrt();
+    (horiz > f32::EPSILON || dy.abs() > f32::EPSILON)
+        .then(|| (facing_pitch(dy, horiz), facing_yaw(dx, dz)))
+}
+
 /// Advance `position` horizontally toward the front of `path` over one frame
 /// of `delta` seconds, popping reached waypoints. Caps the per-frame move to
 /// `MAX_STEP_PER_FRAME` so a stalled frame can't tunnel through walls.

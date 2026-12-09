@@ -23,6 +23,11 @@ pub const FOLLOW_STUCK_TELEPORT: f32 = 10.0;
 /// An owner noclipping high in the sky is out of reach, and the pet has no
 /// floor up there to snap to -- teleporting would leave it hovering.
 pub const MAX_TELEPORT_ASCENT: i32 = 4;
+/// Degrees per second the pet turns while sweeping its view for a way around.
+/// Slow on purpose: a full turn takes 4 s, so each `OBSERVE_INTERVAL` scan only
+/// advances the view a fraction of the `FOV_DEGREES` cone and no ground is
+/// skipped between scans.
+pub const LOOK_AROUND_RATE: f32 = 90.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FollowAction {
@@ -53,6 +58,9 @@ pub struct Nav {
     next_replan: f32,
     /// Memory-clock time planning last started failing; the teleport valve.
     no_path_since: Option<f32>,
+    /// The last plan found no route: the pet is sweeping its view in place so
+    /// perception maps the ground it has not looked at yet.
+    looking_around: bool,
 }
 
 impl Nav {
@@ -64,6 +72,7 @@ impl Nav {
             follow_goal: None,
             next_replan: 0.0,
             no_path_since: None,
+            looking_around: false,
         }
     }
 
@@ -77,9 +86,25 @@ impl Nav {
         !self.walk_path.is_empty()
     }
 
+    /// Following and close enough that the pet need not move right now, so it
+    /// is parked beside the owner.
+    pub fn is_idle(&self) -> bool {
+        self.follow && self.follow_idle
+    }
+
     pub fn stop_walk(&mut self) {
         self.walk_path.clear();
         self.follow_goal = None;
+        self.looking_around = false;
+    }
+
+    /// The yaw for this frame when the pet has nowhere to walk, or `None` when
+    /// it is not stuck. Sweeping the view (the perception cone follows `Yaw`)
+    /// is what maps the ground the pet has not looked at yet -- typically
+    /// behind it -- so the next replan can find a way around.
+    pub fn look_yaw(&self, yaw: f32, delta: f32) -> Option<f32> {
+        self.looking_around
+            .then(|| (yaw + LOOK_AROUND_RATE * delta).rem_euclid(360.0))
     }
 
     /// Follow mode on (`/client pet come`): walk to the owner, then keep up.
@@ -175,11 +200,14 @@ impl Nav {
             self.walk_path = path;
             self.follow_goal = Some(owner);
             self.no_path_since = None;
+            self.looking_around = false;
             return false;
         }
-        // Do not teleport straight away: optimistic memory means most routes
-        // exist, so stand still and let the next scan refresh the map.
+        // Do not teleport straight away: most routes are only missing because
+        // the ground on the other side has not been looked at, so stand still
+        // and turn the view -- the next scan maps a little more.
         self.walk_path.clear();
+        self.looking_around = true;
         let since = *self.no_path_since.get_or_insert(now);
         if now - since > FOLLOW_STUCK_TELEPORT {
             self.no_path_since = None;

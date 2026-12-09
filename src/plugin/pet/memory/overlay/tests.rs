@@ -183,21 +183,34 @@ fn freshness_color_goes_green_to_orange() {
 }
 
 #[test]
-fn the_path_is_drawn_before_the_walls() {
+fn the_path_sits_on_the_floor_the_cells_stand_on() {
     let m = memory_with_solid(&[(0, 1, 0)]);
     let path = VecDeque::from([v(2.5, 1.0, 0.5), v(3.5, 1.0, 0.5)]);
 
     let boxes = boxes(&m, v(0.5, 1.0, 0.5), &path);
     assert_eq!(
         boxes[0],
-        (cell(2, 1, 0), cell(3, 2, 1), PATH_COLOR),
-        "path waypoints come first, one box per cell"
+        (cell(2, 0, 0), cell(3, 1, 1), PATH_COLOR),
+        "path waypoints come first, one box per cell, one block lower"
     );
-    assert_eq!(boxes[1], (cell(3, 1, 0), cell(4, 2, 1), PATH_COLOR));
+    assert_eq!(boxes[1], (cell(3, 0, 0), cell(4, 1, 1), PATH_COLOR));
     assert_eq!(
         boxes[2],
         (cell(0, 1, 0), cell(1, 2, 1), box_color(STEPS - 1)),
         "walls follow the path"
     );
     assert_eq!(boxes.len(), 3);
+}
+
+#[test]
+fn the_path_draws_after_the_memory_boxes() {
+    let m = memory_with_solid(&[(0, 1, 0)]);
+    let path = VecDeque::from([v(9.5, 1.0, 0.5)]);
+
+    let drawn = capped(boxes(&m, v(0.5, 1.0, 0.5), &path), v(0.5, 1.0, 0.5));
+    assert_eq!(
+        drawn.last().map(|b| b.2),
+        Some(PATH_COLOR),
+        "the path blends on top of the floor slab it coincides with"
+    );
 }

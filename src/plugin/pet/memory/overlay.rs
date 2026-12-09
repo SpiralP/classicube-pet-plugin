@@ -39,8 +39,10 @@ use super::{Cell, Memory};
 /// Cells farther than this from the pet are not drawn.
 const VIEW_RADIUS: f32 = 24.0;
 const ALPHA: u8 = 100;
-/// Path cells are tinted cyan, opaque enough to stand out over the walls.
-const PATH_COLOR: PackedCol = PackedCol_Make(0, 200, 255, 180);
+/// Path cells are a soft violet (170, 120, 255). The memory boxes own the
+/// red-green range (green fresh -> orange stale), and cyan was a near-match for
+/// sky and water, so violet is the one hue nothing else in the scene uses.
+const PATH_COLOR: PackedCol = PackedCol_Make(170, 120, 255, 50);
 /// Freshness steps: cells in the same step merge into one slab and share a
 /// tint. Eight steps keep the green -> orange gradient readable while still
 /// letting a whole wall collapse into a single box.
@@ -287,7 +289,14 @@ fn boxes(memory: &Memory, center: Vec3, path: &VecDeque<Vec3>) -> Vec<(Cell, Cel
     let mut boxes: Vec<_> = path
         .iter()
         .map(|&w| {
-            let min = Cell::from_pos(w);
+            let feet = Cell::from_pos(w);
+            // One block lower than the cell the pet stands in: the floor block
+            // the route runs over, so the path reads as the ground it walks on
+            // instead of cubes at body height.
+            let min = Cell {
+                y: feet.y - 1,
+                ..feet
+            };
             let max = Cell {
                 x: min.x + 1,
                 y: min.y + 1,
@@ -312,6 +321,9 @@ fn capped(mut boxes: Vec<(Cell, Cell, PackedCol)>, eye: Vec3) -> Vec<(Cell, Cell
     });
     boxes.truncate(MAX_BOXES);
     boxes.reverse();
+    // Path boxes are drawn last so they always blend on top of the memory
+    // slabs they now sit inside (the floor the route runs over).
+    boxes.sort_by_key(|b| b.2 == PATH_COLOR);
     boxes
 }
 

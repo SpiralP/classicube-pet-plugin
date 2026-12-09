@@ -403,6 +403,24 @@ fn cell_successors_never_fall_through_a_floor() {
 }
 
 // ---------------------------------------------------------------------------
+// aim_at
+// ---------------------------------------------------------------------------
+
+#[test]
+fn aim_at_points_at_the_target_and_refuses_a_coincident_point() {
+    let from = v(0.0, 1.0, 0.0);
+
+    let ahead = aim_at(from, v(0.0, 1.0, 2.0)).expect("level target is a direction");
+    assert!(ahead.0.abs() < 0.01, "level target: level pitch");
+    assert!((ahead.1 - 180.0).abs() < 0.01, "+Z is yaw 180");
+
+    let above = aim_at(from, v(0.0, 2.0, 1.0)).expect("target above is a direction");
+    assert!((above.0 + 45.0).abs() < 0.01, "target above: looks up");
+
+    assert_eq!(aim_at(from, from), None, "no direction to aim");
+}
+
+// ---------------------------------------------------------------------------
 // step_walk
 // ---------------------------------------------------------------------------
 
