@@ -44,8 +44,6 @@ pub struct PetModule {
     // RAII graphics context event handlers for pet skin texture lifecycle.
     _ctx_lost: ContextLostEventHandler,
     _ctx_recreated: ContextRecreatedEventHandler,
-    // Separate handler: the debug overlay owns its own vertex buffer.
-    _overlay_lost: ContextLostEventHandler,
 }
 
 impl PetModule {
@@ -71,23 +69,21 @@ impl PetModule {
                         // borrow first (bring_pet_to_player re-borrows PET).
                         bring_pet_to_player();
                     }
-                    // Debug overlay: draw the pet's remembered cells in world
-                    // space while the 3D matrices are loaded.
+                    // Debug overlay: queue the remembered cells as engine
+                    // selection boxes; they render after the map, under the
+                    // held item and the HUD.
                     let pet = pet.borrow();
-                    memory::overlay::draw(&pet.memory, pet.position());
+                    memory::overlay::update(&pet.memory, pet.position());
                 }
             })),
             ..Default::default()
         };
         let (ctx_lost, ctx_recreated) = skin::install_context_handlers();
-        let mut overlay_lost = ContextLostEventHandler::new();
-        overlay_lost.on(|_| memory::overlay::release_buffer());
         Self {
             hook: Some(LocalPlayerVTableHook::install(hooks)),
             pet,
             _ctx_lost: ctx_lost,
             _ctx_recreated: ctx_recreated,
-            _overlay_lost: overlay_lost,
         }
     }
 }
@@ -113,6 +109,7 @@ impl Module for PetModule {
 
     fn free(&mut self) {
         self.hook = None;
+        // Releases the overlay's selection boxes and resets its state.
         memory::overlay::shutdown();
         // Release the owned GPU texture and unsubscribe context handlers (done
         // automatically when _ctx_lost/_ctx_recreated drop after this fn).

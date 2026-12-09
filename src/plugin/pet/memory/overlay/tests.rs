@@ -13,6 +13,14 @@ fn v(x: f32, y: f32, z: f32) -> Vec3 {
     Vec3 { x, y, z }
 }
 
+fn slab(min: (i32, i32, i32), max: (i32, i32, i32), step: u8) -> Slab {
+    Slab {
+        min: cell(min.0, min.1, min.2),
+        max: cell(max.0, max.1, max.2),
+        step,
+    }
+}
+
 /// Memory observed from the origin with exactly `solid` reported solid.
 fn memory_with_solid(solid: &[(i32, i32, i32)]) -> Memory {
     let solid: HashSet<_> = solid.iter().copied().collect();
@@ -22,49 +30,52 @@ fn memory_with_solid(solid: &[(i32, i32, i32)]) -> Memory {
 }
 
 #[test]
-fn single_cell_emits_six_faces() {
+fn a_single_wall_becomes_one_box() {
     let m = memory_with_solid(&[(0, 1, 0)]);
-    let mut out = Vec::new();
-    build_cells(&m, v(0.5, 1.0, 0.5), &mut out);
-
-    assert_eq!(out.len(), VERTS_PER_CELL);
-    for vert in &out {
-        assert!(
-            (-EXPAND..=1.0 + EXPAND).contains(&vert.x),
-            "x out of the expanded cell: {}",
-            vert.x
-        );
-        assert!(
-            (1.0 - EXPAND..=2.0 + EXPAND).contains(&vert.y),
-            "y out of the expanded cell: {}",
-            vert.y
-        );
-        assert!(
-            (-EXPAND..=1.0 + EXPAND).contains(&vert.z),
-            "z out of the expanded cell: {}",
-            vert.z
-        );
-    }
+    assert_eq!(
+        visible_slabs(&m, v(0.5, 1.0, 0.5)),
+        vec![slab((0, 1, 0), (1, 2, 1), STEPS - 1)]
+    );
 }
 
 #[test]
-fn adjacent_cells_hide_the_shared_face() {
-    let m = memory_with_solid(&[(0, 1, 0), (1, 1, 0)]);
-    let mut out = Vec::new();
-    build_cells(&m, v(0.5, 1.0, 0.5), &mut out);
+fn adjacent_cells_merge_into_one_slab() {
+    let m = memory_with_solid(&[(0, 1, 0), (1, 1, 0), (0, 1, 1), (1, 1, 1)]);
+    assert_eq!(
+        visible_slabs(&m, v(1.0, 1.5, 1.0)),
+        vec![slab((0, 1, 0), (2, 2, 2), STEPS - 1)],
+        "2x2 of the same freshness must collapse into a single box"
+    );
+}
 
-    // 6 faces each, minus the shared pair.
-    assert_eq!(out.len(), 10 * VERTS_PER_FACE);
+#[test]
+fn a_wall_column_merges_along_y() {
+    let m = memory_with_solid(&[(0, 1, 0), (0, 2, 0), (0, 3, 0)]);
+    assert_eq!(
+        visible_slabs(&m, v(0.5, 2.0, 0.5)),
+        vec![slab((0, 1, 0), (1, 4, 1), STEPS - 1)]
+    );
+}
+
+#[test]
+fn a_gap_splits_the_slab() {
+    let m = memory_with_solid(&[(0, 1, 0), (2, 1, 0)]);
+    assert_eq!(visible_slabs(&m, v(1.0, 1.5, 0.5)).len(), 2);
+}
+
+#[test]
+fn different_freshness_steps_do_not_merge() {
+    assert_ne!(step(1.0), step(0.1));
+    assert_eq!(step(1.0), STEPS - 1);
+    assert_eq!(step(0.0), 0);
 }
 
 #[test]
 fn stale_walls_are_not_drawn() {
     let mut m = memory_with_solid(&[(0, 1, 0)]);
     m.advance(WALL_TTL + 0.1);
-    let mut out = Vec::new();
-    build_cells(&m, v(0.5, 1.0, 0.5), &mut out);
     assert!(
-        out.is_empty(),
+        visible_slabs(&m, v(0.5, 1.0, 0.5)).is_empty(),
         "forgotten walls must vanish from the overlay"
     );
 }
@@ -72,19 +83,52 @@ fn stale_walls_are_not_drawn() {
 #[test]
 fn distant_cells_are_culled() {
     let m = memory_with_solid(&[(0, 1, 0)]);
-    let mut out = Vec::new();
 
-    build_cells(&m, v(0.5 + VIEW_RADIUS + 1.0, 1.0, 0.5), &mut out);
-    assert!(out.is_empty(), "cells past VIEW_RADIUS must not be drawn");
+    let far = visible_slabs(&m, v(0.5 + VIEW_RADIUS + 1.0, 1.0, 0.5));
+    assert!(far.is_empty(), "cells past VIEW_RADIUS must not be drawn");
 
-    build_cells(&m, v(0.5 + VIEW_RADIUS - 1.0, 1.0, 0.5), &mut out);
-    assert!(!out.is_empty(), "cells inside VIEW_RADIUS must be drawn");
+    let near = visible_slabs(&m, v(0.5 + VIEW_RADIUS - 1.0, 1.0, 0.5));
+    assert_eq!(near.len(), 1, "cells inside VIEW_RADIUS must be drawn");
+}
+
+#[test]
+fn the_render_list_is_never_overrun() {
+    // A checkerboard never merges along X, so every remembered cell stays its
+    // own box and the cap has to kick in.
+    let mut m = Memory::new();
+    m.observe_area(cell(0, 1, 0), |x, y, z| (x + y + z) % 2 == 0);
+
+    let slabs = visible_slabs(&m, v(0.5, 1.0, 0.5));
+    assert_eq!(slabs.len(), ID_COUNT);
+}
+
+#[test]
+fn the_cap_keeps_the_nearest_slabs() {
+    let center = v(0.5, 1.0, 0.5);
+    let mut m = Memory::new();
+    m.observe_area(cell(0, 1, 0), |x, y, z| (x + y + z) % 2 == 0);
+
+    let mut all: Vec<f32> = merge(&m, center)
+        .iter()
+        .map(|s| dist2(s.middle(), center))
+        .collect();
+    all.sort_unstable_by(f32::total_cmp);
+
+    let kept = visible_slabs(&m, center);
+    assert_eq!(kept.len(), ID_COUNT);
+    let limit = all[ID_COUNT - 1];
+    for slab in &kept {
+        assert!(
+            dist2(slab.middle(), center) <= limit + 0.001,
+            "every kept slab must be among the nearest ones"
+        );
+    }
 }
 
 #[test]
 fn freshness_color_goes_green_to_orange() {
-    let fresh = freshness_color(1.0);
-    let old = freshness_color(0.01);
+    let fresh = box_color(STEPS - 1);
+    let old = box_color(0);
 
     assert_eq!(PackedCol_A(fresh), ALPHA);
     assert_eq!(PackedCol_A(old), ALPHA);

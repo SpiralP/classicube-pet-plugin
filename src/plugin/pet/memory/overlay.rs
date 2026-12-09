@@ -1,111 +1,60 @@
 //! Debug visualization of the pet's remembered map: one translucent box per
-//! fresh remembered wall cell, tinted by how much of the TTL is left (green =
-//! just seen, orange = about to be forgotten).
+//! run of fresh remembered wall cells, tinted by how much of the TTL is left
+//! (green = just seen, orange = about to be forgotten).
 //!
-//! Draws through `Gfx` while the camera matrices are loaded, so it is render
-//! hook only -- never test-reachable. The pure part (`build_cells`) is what the
-//! tests exercise.
+//! The boxes are queued into ClassiCube's selection-box list (`Selections_Add`)
+//! from the pet's render hook, and the engine draws that list inside the 3D
+//! pass, after the map. Letting the engine draw means every box is
+//! depth-tested against the world, blended, and layered under the held item,
+//! the nametags and the HUD for free. Drawing our own quads from the render
+//! hook would run *before* the map (`Entities_RenderModels` ordering) and erase
+//! the world behind each box, and the 2D pass runs after the held item, so
+//! anything drawn there paints over it.
+//!
+//! The list is a shared engine resource with one box per id, so the cells are
+//! merged into slabs first - a wall collapses into one box - before filling it.
+//! The pure [`visible_slabs`] pass is what the tests exercise.
 
 #[cfg(test)]
 mod tests;
 
-use std::{cell::RefCell, os::raw::c_int};
+use std::{cell::RefCell, collections::HashMap};
 
-use classicube_sys::{
-    Gfx, Gfx_DrawVb_IndexedTris, Gfx_LockDynamicVb, Gfx_SetAlphaBlending, Gfx_SetAlphaTest,
-    Gfx_SetVertexFormat, Gfx_UnlockDynamicVb, GfxResourceID, OwnedGfxVertexBuffer, PackedCol,
-    PackedCol_Make, Vec3, VertexColoured, VertexFormat__VERTEX_FORMAT_COLOURED,
-};
+use classicube_sys::{IVec3, PackedCol, PackedCol_Make, Selections_Add, Selections_Remove, Vec3};
 
 use super::{Cell, Memory};
 
 /// Cells farther than this from the pet are not drawn.
 const VIEW_RADIUS: f32 = 24.0;
-/// Hard cap on boxes per frame; also sizes the dynamic vertex buffer.
-const MAX_CELLS: usize = 512;
-/// Push every face this far outside the real block surface so the overlay wins
-/// the depth test against the world block instead of z-fighting with it.
-const EXPAND: f32 = 0.01;
+/// Ids we hand to the engine: the whole list (0..=255). Other plugins and the
+/// server's CPE SelectionBox extension share it, so their boxes are clobbered
+/// while the overlay is on; merging keeps us from needing the space anyway.
+const ID_COUNT: usize = 256;
 const ALPHA: u8 = 100;
+/// Freshness steps: cells in the same step merge into one slab and share a
+/// tint. Eight steps keep the green -> orange gradient readable while still
+/// letting a whole wall collapse into a single box.
+const STEPS: u8 = 8;
 
-/// Two triangles x three vertices x two windings. Both windings are emitted so
-/// the boxes render whether or not face culling happens to be enabled by
-/// whatever drew before us in the frame.
-const VERTS_PER_FACE: usize = 12;
-const VERTS_PER_CELL: usize = 6 * VERTS_PER_FACE;
-const MAX_VERTICES: c_int = (MAX_CELLS * VERTS_PER_CELL) as c_int;
-
-/// One cube face: neighbour offset (for hiding internal faces between two
-/// remembered cells) and its 4 corners in unit-cube coordinates.
-const FACES: [([i32; 3], [[f32; 3]; 4]); 6] = [
-    (
-        [1, 0, 0],
-        [
-            [1.0, 0.0, 0.0],
-            [1.0, 0.0, 1.0],
-            [1.0, 1.0, 1.0],
-            [1.0, 1.0, 0.0],
-        ],
-    ),
-    (
-        [-1, 0, 0],
-        [
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 1.0, 1.0],
-        ],
-    ),
-    (
-        [0, 1, 0],
-        [
-            [0.0, 1.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [1.0, 1.0, 1.0],
-            [0.0, 1.0, 1.0],
-        ],
-    ),
-    (
-        [0, -1, 0],
-        [
-            [0.0, 0.0, 1.0],
-            [1.0, 0.0, 1.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0],
-        ],
-    ),
-    (
-        [0, 0, 1],
-        [
-            [1.0, 0.0, 1.0],
-            [0.0, 0.0, 1.0],
-            [0.0, 1.0, 1.0],
-            [1.0, 1.0, 1.0],
-        ],
-    ),
-    (
-        [0, 0, -1],
-        [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [0.0, 1.0, 0.0],
-        ],
-    ),
-];
+/// A merged run of remembered cells, in cell coordinates. `max` is exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slab {
+    min: Cell,
+    max: Cell,
+    step: u8,
+}
 
 struct Overlay {
     enabled: bool,
-    vb: Option<OwnedGfxVertexBuffer>,
-    /// Reused between frames; never exceeds `MAX_CELLS * VERTS_PER_CELL`.
-    vertices: Vec<VertexColoured>,
+    /// Boxes filled last frame; ids `used..previous` are removed this frame.
+    used: usize,
 }
 
 thread_local! {
     // On by default: the overlay is the only way to see what the pet actually
     // remembers. `/client pet overlay` turns it off.
     static OVERLAY: RefCell<Overlay> = const {
-        RefCell::new(Overlay { enabled: true, vb: None, vertices: Vec::new() })
+        RefCell::new(Overlay { enabled: true, used: 0 })
     };
 }
 
@@ -114,15 +63,10 @@ pub fn toggle() -> bool {
     OVERLAY.with_borrow_mut(|o| {
         o.enabled = !o.enabled;
         if !o.enabled {
-            o.vb = None;
+            clear(o);
         }
         o.enabled
     })
-}
-
-/// Drop the GPU buffer; the graphics context is gone, the id is dead.
-pub fn release_buffer() {
-    OVERLAY.with_borrow_mut(|o| o.vb = None);
 }
 
 /// Full teardown (plugin unload). The thread-local survives Init -> Free ->
@@ -130,57 +74,154 @@ pub fn release_buffer() {
 /// off.
 pub fn shutdown() {
     OVERLAY.with_borrow_mut(|o| {
-        *o = Overlay {
-            enabled: true,
-            vb: None,
-            vertices: Vec::new(),
-        };
+        clear(o);
+        o.enabled = true;
     });
 }
 
-/// Draw the pet's remembered walls around `center` (the pet's position). No-op
-/// unless the overlay is enabled.
-pub fn draw(memory: &Memory, center: Vec3) {
-    OVERLAY.with_borrow_mut(|o| {
-        if !o.enabled {
-            return;
-        }
-        // SAFETY: Gfx is a valid global; a lost context means any buffer id we
-        // hold is dead, so there is nothing to draw into.
-        if unsafe { Gfx.LostContext } != 0 {
-            return;
-        }
-
-        build_cells(memory, center, &mut o.vertices);
-        if o.vertices.is_empty() {
-            return;
-        }
-        if o.vb.is_none() {
-            o.vb = OwnedGfxVertexBuffer::new(VertexFormat__VERTEX_FORMAT_COLOURED, MAX_VERTICES);
-        }
-        let Some(vb) = &o.vb else { return };
-        draw_vertices(vb.resource_id, &o.vertices);
-    });
-}
-
-/// Append the vertices of every fresh remembered wall within `VIEW_RADIUS` of
-/// `center` to `out`. Pure: no FFI, safe to call from tests.
-fn build_cells(memory: &Memory, center: Vec3, out: &mut Vec<VertexColoured>) {
-    out.clear();
-    let mut drawn = 0;
-    for (cell, remaining) in memory.fresh_walls() {
-        if drawn == MAX_CELLS {
-            break;
-        }
-        let dx = cell.x as f32 + 0.5 - center.x;
-        let dy = cell.y as f32 + 0.5 - center.y;
-        let dz = cell.z as f32 + 0.5 - center.z;
-        if dx * dx + dy * dy + dz * dz > VIEW_RADIUS * VIEW_RADIUS {
-            continue;
-        }
-        push_cell(out, cell, memory, freshness_color(remaining));
-        drawn += 1;
+/// Drop every box we own.
+fn clear(o: &mut Overlay) {
+    for i in 0..o.used {
+        // SAFETY: ids below ID_COUNT; removing a missing id is a no-op.
+        unsafe { Selections_Remove(box_id(i)) };
     }
+    o.used = 0;
+}
+
+/// Reconcile the engine's selection list with the fresh remembered walls
+/// around `center` (the pet's position). Called from the 3D pass (the pet's
+/// render hook), so `Selections_Render` later in the same frame draws them.
+pub fn update(memory: &Memory, center: Vec3) {
+    OVERLAY.with_borrow_mut(|o| {
+        let mut used = 0;
+        if o.enabled {
+            for slab in visible_slabs(memory, center) {
+                add_box(used, slab);
+                used += 1;
+            }
+        }
+        // Walls expired, the overlay shrank, or it was turned off: release the
+        // ids we no longer fill.
+        for i in used..o.used {
+            // SAFETY: ids below ID_COUNT; removing a missing id is a no-op.
+            unsafe { Selections_Remove(box_id(i)) };
+        }
+        o.used = used;
+    });
+}
+
+/// Fresh remembered walls within `VIEW_RADIUS` of `center`, merged into slabs,
+/// nearest first and capped at `ID_COUNT`. Pure: no FFI, safe in tests.
+fn visible_slabs(memory: &Memory, center: Vec3) -> Vec<Slab> {
+    let mut slabs = merge(memory, center);
+    // Nearest first, so the cap keeps what surrounds the pet.
+    slabs.sort_unstable_by(|a, b| dist2(a.middle(), center).total_cmp(&dist2(b.middle(), center)));
+    slabs.truncate(ID_COUNT);
+    slabs
+}
+
+/// Greedy 3D merge of adjacent same-freshness cells into box runs: extend along
+/// X, then whole rows along Z, then whole slabs along Y.
+fn merge(memory: &Memory, center: Vec3) -> Vec<Slab> {
+    let mut pending: HashMap<Cell, u8> = memory
+        .fresh_walls()
+        .filter(|(cell, _)| in_view(*cell, center))
+        .map(|(cell, remaining)| (cell, step(remaining)))
+        .collect();
+
+    // Deterministic seed order, so the merge is reproducible.
+    let mut seeds: Vec<Cell> = pending.keys().copied().collect();
+    seeds.sort_unstable_by_key(|c| (c.y, c.z, c.x));
+
+    let mut slabs = Vec::new();
+    for seed in seeds {
+        let Some(&step) = pending.get(&seed) else {
+            continue;
+        };
+        let mut max = seed;
+
+        while pending.get(&Cell {
+            x: max.x + 1,
+            ..max
+        }) == Some(&step)
+        {
+            max.x += 1;
+        }
+        'z: loop {
+            for x in seed.x..=max.x {
+                if pending.get(&Cell {
+                    x,
+                    y: max.y,
+                    z: max.z + 1,
+                }) != Some(&step)
+                {
+                    break 'z;
+                }
+            }
+            max.z += 1;
+        }
+        'y: loop {
+            for x in seed.x..=max.x {
+                for z in seed.z..=max.z {
+                    if pending.get(&Cell { x, y: max.y + 1, z }) != Some(&step) {
+                        break 'y;
+                    }
+                }
+            }
+            max.y += 1;
+        }
+
+        for x in seed.x..=max.x {
+            for y in seed.y..=max.y {
+                for z in seed.z..=max.z {
+                    pending.remove(&Cell { x, y, z });
+                }
+            }
+        }
+        slabs.push(Slab {
+            min: seed,
+            max: Cell {
+                x: max.x + 1,
+                y: max.y + 1,
+                z: max.z + 1,
+            },
+            step,
+        });
+    }
+    slabs
+}
+
+impl Slab {
+    fn middle(self) -> Vec3 {
+        Vec3 {
+            x: ((self.min.x + self.max.x) as f32) / 2.0,
+            y: ((self.min.y + self.max.y) as f32) / 2.0,
+            z: ((self.min.z + self.max.z) as f32) / 2.0,
+        }
+    }
+}
+
+fn dist2(a: Vec3, b: Vec3) -> f32 {
+    let (dx, dy, dz) = (a.x - b.x, a.y - b.y, a.z - b.z);
+    dx * dx + dy * dy + dz * dz
+}
+
+fn in_view(cell: Cell, center: Vec3) -> bool {
+    let dx = cell.x as f32 + 0.5 - center.x;
+    let dy = cell.y as f32 + 0.5 - center.y;
+    let dz = cell.z as f32 + 0.5 - center.z;
+    dx * dx + dy * dy + dz * dz <= VIEW_RADIUS * VIEW_RADIUS
+}
+
+/// Which freshness step a remaining-TTL fraction falls in.
+fn step(remaining: f32) -> u8 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "t is clamped to 0..=1 and scaled by STEPS, so it fits in a u8"
+    )]
+    let s = (remaining.clamp(0.0, 1.0) * f32::from(STEPS - 1)).round() as u8;
+    s.min(STEPS - 1)
 }
 
 /// Green when just seen, orange as the TTL runs out.
@@ -189,74 +230,35 @@ fn build_cells(memory: &Memory, center: Vec3, out: &mut Vec<VertexColoured>) {
     clippy::cast_sign_loss,
     reason = "t is clamped to 0..=1, so the product is a valid 0..=255 byte"
 )]
-fn freshness_color(remaining: f32) -> PackedCol {
-    let t = remaining.clamp(0.0, 1.0);
+fn freshness_color(t: f32) -> PackedCol {
+    let t = t.clamp(0.0, 1.0);
     PackedCol_Make(((1.0 - t) * 255.0) as u8, (t * 255.0) as u8, 0, ALPHA)
 }
 
-/// Emit the visible faces of one remembered cell's box.
-fn push_cell(out: &mut Vec<VertexColoured>, cell: Cell, memory: &Memory, col: PackedCol) {
-    let base = [cell.x as f32, cell.y as f32, cell.z as f32];
-    let scale = 1.0 + 2.0 * EXPAND;
-
-    for ([nx, ny, nz], corners) in FACES {
-        // Internal face: the neighbour is remembered solid too, so this face is
-        // never visible and would only z-fight with the neighbour's.
-        let neighbour = Cell {
-            x: cell.x + nx,
-            y: cell.y + ny,
-            z: cell.z + nz,
-        };
-        if memory.is_wall(neighbour) {
-            continue;
-        }
-
-        let vertex = |c: [f32; 3]| VertexColoured {
-            x: base[0] - EXPAND + c[0] * scale,
-            y: base[1] - EXPAND + c[1] * scale,
-            z: base[2] - EXPAND + c[2] * scale,
-            Col: col,
-        };
-        let v = [
-            vertex(corners[0]),
-            vertex(corners[1]),
-            vertex(corners[2]),
-            vertex(corners[3]),
-        ];
-        for [a, b, c] in [[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]] {
-            out.push(v[a]);
-            out.push(v[b]);
-            out.push(v[c]);
-        }
-    }
+fn box_color(step: u8) -> PackedCol {
+    freshness_color(f32::from(step) / f32::from(STEPS - 1))
 }
 
-/// Upload and draw `vertices` as triangles in world space. Must be called
-/// inside the 3D render pass (camera matrices loaded), which is why only the
-/// local player's `RenderModel` hook calls it.
-fn draw_vertices(vb: GfxResourceID, vertices: &[VertexColoured]) {
+fn box_id(i: usize) -> u8 {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "vertices.len() is capped at MAX_VERTICES, far below c_int::MAX"
+        reason = "i < ID_COUNT = 256, so the cast is exact"
     )]
-    let count = vertices.len() as c_int;
+    let id = i as u8;
+    id
+}
 
-    // SAFETY: `vb` is a live dynamic VB of VERTEX_FORMAT_COLOURED sized for
-    // MAX_VERTICES >= count, and the caller runs inside the 3D pass.
-    unsafe {
-        Gfx_SetVertexFormat(VertexFormat__VERTEX_FORMAT_COLOURED);
-        // Entities_RenderModels() leaves alpha test on, which would discard
-        // most of a 39%-alpha overlay; restore it for the entities after us.
-        Gfx_SetAlphaTest(0);
-        Gfx_SetAlphaBlending(1);
-
-        let ptr = Gfx_LockDynamicVb(vb, VertexFormat__VERTEX_FORMAT_COLOURED, count)
-            .cast::<VertexColoured>();
-        ptr.copy_from_nonoverlapping(vertices.as_ptr(), vertices.len());
-        Gfx_UnlockDynamicVb(vb);
-        Gfx_DrawVb_IndexedTris(count);
-
-        Gfx_SetAlphaBlending(0);
-        Gfx_SetAlphaTest(1);
-    }
+fn add_box(i: usize, slab: Slab) {
+    let p1 = IVec3 {
+        x: slab.min.x,
+        y: slab.min.y,
+        z: slab.min.z,
+    };
+    let p2 = IVec3 {
+        x: slab.max.x,
+        y: slab.max.y,
+        z: slab.max.z,
+    };
+    // SAFETY: ids below ID_COUNT; p1/p2 outlive the call.
+    unsafe { Selections_Add(box_id(i), &p1, &p2, box_color(slab.step)) };
 }
