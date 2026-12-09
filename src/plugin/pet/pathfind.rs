@@ -213,6 +213,36 @@ pub fn can_stand<G: Grid>(g: &G, c: Cell) -> bool {
         && is_passable(g, c.x, c.y + 1, c.z)
 }
 
+/// The first standable cell around `owner`: where a teleporting pet lands so
+/// it appears beside the player instead of inside them. Flattest first, then
+/// one up, then one down. Falls back to `owner`'s own cell when every
+/// neighbour is blocked (a player boxed into a 1-wide hole still gets a pet).
+pub fn beside<G: Grid>(g: &G, owner: Cell) -> Cell {
+    const DIRS: [(i32, i32); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
+    for dy in [0, 1, -1] {
+        for (dx, dz) in DIRS {
+            let c = Cell {
+                x: owner.x + dx,
+                y: owner.y + dy,
+                z: owner.z + dz,
+            };
+            if can_stand(g, c) {
+                return c;
+            }
+        }
+    }
+    owner
+}
+
 /// Snap `c` down to the nearest standable cell within `MAX_FALL`, or return
 /// `None` if no such cell exists.
 ///

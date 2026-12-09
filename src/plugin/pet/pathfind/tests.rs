@@ -327,6 +327,55 @@ fn snap_to_ground_on_slab_bumps_up() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// beside
+// ---------------------------------------------------------------------------
+
+#[test]
+fn beside_lands_next_to_the_player_not_on_them() {
+    let mut g = FakeGrid::new(10, 5, 10);
+    g.fill_floor(0);
+    let owner = Cell { x: 5, y: 1, z: 5 };
+    let landed = beside(&g, owner);
+    assert_ne!(landed, owner, "must not land inside the player");
+    assert_eq!(
+        landed,
+        Cell { x: 6, y: 1, z: 5 },
+        "first flat neighbour wins"
+    );
+    assert!(can_stand(&g, landed));
+}
+
+#[test]
+fn beside_walks_around_blocked_neighbours() {
+    let mut g = FakeGrid::new(10, 5, 10);
+    g.fill_floor(0);
+    let owner = Cell { x: 5, y: 1, z: 5 };
+    // Wall off the four orthogonal neighbours; a flat diagonal must be picked.
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        g.set_solid(5 + dx, 1, 5 + dz);
+    }
+    let landed = beside(&g, owner);
+    assert_eq!(landed, Cell { x: 6, y: 1, z: 6 });
+}
+
+#[test]
+fn beside_falls_back_to_the_player_when_boxed_in() {
+    let mut g = FakeGrid::new(10, 5, 10);
+    g.fill_floor(0);
+    let owner = Cell { x: 5, y: 1, z: 5 };
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            if (dx, dz) != (0, 0) {
+                for y in 1..=3 {
+                    g.set_solid(5 + dx, y, 5 + dz);
+                }
+            }
+        }
+    }
+    assert_eq!(beside(&g, owner), owner, "no room: land on the player");
+}
+
 #[test]
 fn find_path_goal_on_slab() {
     // Reproduces the report: player is standing on a slab, /client pet come

@@ -238,9 +238,17 @@ pub fn bring_pet_to_player() -> bool {
     let position = local_player.get_position();
     let [pitch, yaw] = local_player.get_head();
     let rot = local_player.get_rot();
+    // Land beside the player, never inside them; the pet's cell center is one
+    // block off with the same facing.
+    let destination = if pathfind::world_is_loaded() {
+        let cell = pathfind::beside(&pathfind::WorldGrid, Cell::from_pos(position));
+        pathfind::waypoints(&[cell])[0]
+    } else {
+        position
+    };
     let mut pet = pet.borrow_mut();
     pet.spawned = true;
-    pet.set_transform(position, pitch, yaw, rot);
+    pet.set_transform(destination, pitch, yaw, rot);
     true
 }
 
