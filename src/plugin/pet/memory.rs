@@ -16,7 +16,7 @@ pub const OBSERVE_INTERVAL: f32 = 0.25;
 /// is lazy).
 pub const SWEEP_INTERVAL: f32 = 10.0;
 /// Half-extent of the scanned cylinder in X/Z.
-pub const OBSERVE_RADIUS: i32 = 6;
+pub const OBSERVE_RADIUS: i32 = 12;
 /// Cells scanned below the pet's feet cell.
 pub const OBSERVE_DOWN: i32 = 2;
 /// Cells scanned above the pet's feet cell.

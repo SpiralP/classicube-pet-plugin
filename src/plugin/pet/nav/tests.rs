@@ -1,6 +1,6 @@
 use super::*;
 use crate::plugin::pet::{
-    memory::{FOV_DEGREES, WALL_TTL},
+    memory::{FOV_DEGREES, OBSERVE_RADIUS, WALL_TTL},
     pathfind::step_walk,
 };
 
@@ -490,13 +490,13 @@ fn pet_walks_again_once_the_owner_is_far_enough() {
     nav.update(me, Some(cell(0, 1, 0)), &m);
     assert!(!nav.is_walking());
 
-    let owner = cell(0, 1, 8);
+    let owner = cell(0, 1, OBSERVE_RADIUS + 2);
     nav.update(me, Some(owner), &m);
     assert_eq!(nav.follow_goal, Some(owner), "follow resumes");
     // The owner is past the mapped disc, so the walk stops at its edge.
     assert_eq!(
         Cell::from_pos(*nav.walk_path.back().unwrap()),
-        cell(0, 1, 6)
+        cell(0, 1, OBSERVE_RADIUS)
     );
 }
 
@@ -505,7 +505,7 @@ fn the_plan_only_walks_mapped_ground() {
     let m = memory_with(&[]);
     let mut nav = Nav::new();
     nav.set_follow(true);
-    // The owner is far outside the pet's 6-cell mapping radius.
+    // The owner is far outside the pet's mapping radius.
     nav.update(pos(cell(0, 1, 0)), Some(cell(20, 1, 0)), &m);
 
     let cells = path_cells(&nav);
@@ -515,7 +515,7 @@ fn the_plan_only_walks_mapped_ground() {
     }
     assert_eq!(
         cells.last().copied(),
-        Some(cell(6, 1, 0)),
+        Some(cell(OBSERVE_RADIUS, 1, 0)),
         "stops at the frontier"
     );
 }
