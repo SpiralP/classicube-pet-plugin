@@ -8,15 +8,14 @@ use classicube_helpers::{
     entities::{ENTITY_SELF_ID, Entity},
     tab_list::remove_color,
 };
-use classicube_sys::{ENTITIES_MAX_COUNT, OwnedChatCommand, cc_string};
+use classicube_sys::{Commands_Unregister, ENTITIES_MAX_COUNT, OwnedChatCommand, cc_string};
 use tracing::{debug, warn};
 
 use crate::plugin::{custom_models, is_plugin_active, module::Module, pet, storage};
 
 thread_local!(
-    // Pinned for the whole process. `OwnedChatCommand`'s Drop frees memory
-    // still referenced by ClassiCube's `cmds_head` list, which has no
-    // unregister API -- register once, never clear this slot.
+    // Registered on Init, unregistered and dropped on Free, so a reload
+    // registers a fresh command instead of double-registering.
     static COMMAND: RefCell<Option<OwnedChatCommand>> = const { RefCell::new(None) };
 );
 
@@ -252,34 +251,42 @@ pub struct CommandModule;
 impl CommandModule {
     pub fn init() -> Self {
         COMMAND.with_borrow_mut(|slot| {
-            if slot.is_none() {
-                let mut command = OwnedChatCommand::new(
-                    "Pet",
-                    execute,
-                    false, // not singleplayer-only
-                    vec![
-                        "&aUsage: &f/client pet here",
-                        "&eBring your pet to your position.",
-                        "&aUsage: &f/client pet copy [name]",
-                        "&eCopy an entity's model to your pet. No name copies your own model.",
-                        "&aUsage: &f/client pet come",
-                        "&eMake your pet walk to you and then keep following you.",
-                        "&aUsage: &f/client pet stay",
-                        "&eStop following and park your pet where it is.",
-                        "&aUsage: &f/client pet save <name>",
-                        "&eSave the custom model currently on your pet.",
-                        "&aUsage: &f/client pet saved",
-                        "&eList your saved models.",
-                        "&aUsage: &f/client pet load <name>",
-                        "&eLoad a saved model onto your pet.",
-                    ],
-                );
-                command.register();
-                *slot = Some(command);
-            }
+            let mut command = OwnedChatCommand::new(
+                "Pet",
+                execute,
+                false, // not singleplayer-only
+                vec![
+                    "&aUsage: &f/client pet here",
+                    "&eBring your pet to your position.",
+                    "&aUsage: &f/client pet copy [name]",
+                    "&eCopy an entity's model to your pet. No name copies your own model.",
+                    "&aUsage: &f/client pet come",
+                    "&eMake your pet walk to you and then keep following you.",
+                    "&aUsage: &f/client pet stay",
+                    "&eStop following and park your pet where it is.",
+                    "&aUsage: &f/client pet save <name>",
+                    "&eSave the custom model currently on your pet.",
+                    "&aUsage: &f/client pet saved",
+                    "&eList your saved models.",
+                    "&aUsage: &f/client pet load <name>",
+                    "&eLoad a saved model onto your pet.",
+                ],
+            );
+            command.register();
+            *slot = Some(command);
         });
         Self
     }
 }
 
-impl Module for CommandModule {}
+impl Module for CommandModule {
+    fn free(&mut self) {
+        COMMAND.with_borrow_mut(|slot| {
+            if let Some(mut command) = slot.take() {
+                // SAFETY: unregister before dropping -- ClassiCube's `cmds_head`
+                // list must never point at freed memory.
+                unsafe { Commands_Unregister(command.command.as_mut()) };
+            }
+        });
+    }
+}
