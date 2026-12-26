@@ -9,7 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 anyhow = "=1.0.105"
-borsh = { version = "=1.8.1", features = ["derive"] }
+borsh = { version = "=1.9.0", features = ["derive"] }
 png = "=0.18.1"
 reqwest = "=0.13.5"
 zerocopy = { version = "=0.8.66", features = ["derive"] }
